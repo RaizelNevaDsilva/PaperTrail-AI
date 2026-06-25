@@ -171,7 +171,7 @@ The Gemini API powers the AI capabilities of the application, including:
 
 ### 8. Rule-Based Fallback
 
-When AI services are unavailable or API limits are reached, the system performs basic keyword-based extraction to ensure uninterrupted functionality.
+Whenever Gemini API requests cannot be processed, the application automatically falls back to a rule-based extraction mechanism that uses heading detection, keyword heuristics, and pattern matching to extract meaningful information from research papers.
 
 ---
 
