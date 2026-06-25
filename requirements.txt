@@ -1,0 +1,4 @@
+streamlit
+google-antigravity
+pypdf
+google-genai
