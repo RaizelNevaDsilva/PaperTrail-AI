@@ -22,6 +22,18 @@ if "paper_analyses" not in st.session_state:
 if "query_answer" not in st.session_state:
     st.session_state.query_answer = None
 
+if "query_status" not in st.session_state:
+    st.session_state.query_status = None
+
+if "paper_chunks" not in st.session_state:
+    st.session_state.paper_chunks = []
+
+if "comparison_result" not in st.session_state:
+    st.session_state.comparison_result = None
+
+if "execution_status" not in st.session_state:
+    st.session_state.execution_status = None
+
 # ---------------------------------------------------------------------------
 # Page configuration
 # ---------------------------------------------------------------------------
@@ -120,7 +132,11 @@ with col1:
         if st.button("Clear Results", use_container_width=True):
             st.session_state.report = None
             st.session_state.paper_analyses = None
+            st.session_state.paper_chunks = []
+            st.session_state.comparison_result = None
             st.session_state.query_answer = None
+            st.session_state.query_status = None
+            st.session_state.execution_status = None
             st.rerun()
 
 # ---------------------------------------------------------------------------
@@ -146,8 +162,9 @@ with col2:
                 os.makedirs(temp_dir, exist_ok=True)
 
                 pdf_paths = []
-                for uploaded_file in uploaded_files:
-                    temp_path = os.path.join(temp_dir, uploaded_file.name)
+                for idx, uploaded_file in enumerate(uploaded_files):
+                    safe_name = os.path.basename(uploaded_file.name) or f"upload_{idx}.pdf"
+                    temp_path = os.path.join(temp_dir, f"{idx}_{safe_name}")
                     with open(temp_path, "wb") as f:
                         f.write(uploaded_file.getbuffer())
                     pdf_paths.append(temp_path)
@@ -162,8 +179,12 @@ with col2:
                     # Persist results in session_state so they survive reruns
                     st.session_state.report = report
                     st.session_state.paper_analyses = coordinator.paper_analyses
+                    st.session_state.paper_chunks = coordinator.all_chunks
+                    st.session_state.comparison_result = coordinator.comparison_result
+                    st.session_state.execution_status = coordinator.execution_status
                     # Clear any previous query answer when a new analysis runs
                     st.session_state.query_answer = None
+                    st.session_state.query_status = None
 
                     st.success("✅ Analysis completed successfully!")
 
@@ -186,6 +207,28 @@ with col2:
     # question input below, so the report is never lost.
 
     if st.session_state.report is not None:
+        exec_status = st.session_state.get("execution_status") or {}
+        overall_mode = exec_status.get("overall_mode", "fallback")
+        key_source = exec_status.get("key_source")
+        reasons = exec_status.get("reasons", [])
+
+        if overall_mode == "gemini":
+            st.success(
+                f"🤖 **Execution Mode: Gemini AI** "
+                f"(API key loaded from `{key_source}`; extraction: `gemini-3.5-flash-lite`, "
+                f"comparison & synthesis: `gemini-3.8-flash`)"
+            )
+        elif overall_mode == "partial":
+            detail = " | ".join(reasons[:2]) if reasons else "One or more stages fell back to heuristics."
+            st.warning(
+                f"⚠️ **Execution Mode: Partial Gemini + Rule-Based Fallback** — {detail}"
+            )
+        else:
+            detail = " | ".join(reasons[:2]) if reasons else "No Gemini API key configured."
+            st.warning(
+                f"🛠️ **Execution Mode: Rule-Based Fallback** — {detail}"
+            )
+
         st.markdown('<div class="report-container">', unsafe_allow_html=True)
         st.markdown(st.session_state.report)
         st.markdown('</div>', unsafe_allow_html=True)
@@ -211,13 +254,28 @@ with col2:
         if ask_button and question.strip():
             from agents.research_query_skill import ResearchQuerySkill
             skill = ResearchQuerySkill()
-            st.session_state.query_answer = skill.answer_question(
+            structured_ans = skill.answer_question_structured(
                 question,
-                st.session_state.paper_analyses or []
+                st.session_state.paper_analyses or [],
+                chunks=st.session_state.get("paper_chunks") or [],
+                comparison_result=st.session_state.get("comparison_result"),
             )
+            st.session_state.query_answer = skill.format_markdown(question, structured_ans)
+            st.session_state.query_status = {
+                "mode": getattr(skill, "last_execution_mode", "fallback"),
+                "model": getattr(skill, "last_model", None),
+                "reason": getattr(skill, "last_fallback_reason", None),
+                "abstained": structured_ans.abstained,
+            }
 
         # Display the answer if one exists (persists across reruns)
         if st.session_state.query_answer:
+            q_status = st.session_state.get("query_status") or {}
+            if q_status.get("mode") == "gemini":
+                st.caption("🤖 Q&A Mode: Gemini (`gemini-3.5-flash-lite`) + Local Hybrid Retrieval (BM25 + TF-IDF)")
+            else:
+                reason = q_status.get("reason") or "Rule-based extractive retrieval"
+                st.caption(f"🛠️ Q&A Mode: Local Hybrid Retrieval Fallback — {reason}")
             st.markdown('<div class="query-container">', unsafe_allow_html=True)
             st.markdown(st.session_state.query_answer)
             st.markdown('</div>', unsafe_allow_html=True)

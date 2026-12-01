@@ -1,382 +1,482 @@
 """
 Research Query Skill for PaperTrail AI.
 
-Answers user questions about uploaded papers using already-extracted paper analyses.
-Does not reprocess PDFs. Operates entirely on the structured analysis dicts produced
-by PDFAnalysisAgent.
+Answers user questions over parsed paper chunks using local hybrid retrieval
+(rank-bm25 + pure-Python/NumPy TF-IDF cosine similarity) and gemini-3.5-flash-lite
+with inline [Paper, Sec, p.X] citations and explicit abstention when evidence
+is missing. Includes exponential backoff on 429 and a deterministic fallback.
 """
 
+import math
 import re
+from collections import Counter
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+from google.genai import types
+from rank_bm25 import BM25Okapi
+
+from utils.llm_client import (
+    MODEL_QA,
+    create_genai_client,
+    generate_with_backoff,
+)
+from utils.pdf_parser import ParsedChunk
+from utils.schemas import (
+    CitationRef,
+    CrossPaperComparison,
+    GroundedAnswer,
+    PaperProfile,
+)
+
+_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
+    "could", "did", "do", "does", "for", "from", "had", "has", "have", "how",
+    "in", "into", "is", "it", "its", "may", "might", "more", "most", "of",
+    "on", "or", "our", "paper", "papers", "say", "says", "should", "study",
+    "studies", "such", "that", "the", "their", "them", "there", "these",
+    "they", "this", "those", "to", "use", "used", "using", "was", "were",
+    "what", "when", "where", "which", "who", "why", "will", "with", "would",
+}
+
+
+def _tokenize(text: str) -> List[str]:
+    clean = re.sub(r'[^a-z0-9%.\s]', ' ', (text or "").lower())
+    tokens = []
+    for raw in clean.split():
+        tok = raw.strip(".")
+        if len(tok) >= 2 and tok not in _STOP_WORDS:
+            tokens.append(tok)
+    return tokens
+
+
+class HybridChunkRetriever:
+    """
+    Completely local hybrid retriever combining BM25Okapi and TF-IDF cosine
+    similarity over provenance-tagged ParsedChunk objects.
+    """
+
+    def __init__(self, chunks: Sequence[ParsedChunk]):
+        self.chunks: List[ParsedChunk] = list(chunks)
+        self._tokenized_docs: List[List[str]] = [_tokenize(c.text) for c in self.chunks]
+        self._bm25: Optional[BM25Okapi] = None
+        self._vocab: Dict[str, int] = {}
+        self._idf: Optional[np.ndarray] = None
+        self._tfidf_matrix: Optional[np.ndarray] = None
+
+        if self.chunks and any(self._tokenized_docs):
+            # rank-bm25 fails on completely empty corpus; ensure non-empty placeholder if needed
+            safe_docs = [doc if doc else ["_empty_"] for doc in self._tokenized_docs]
+            self._bm25 = BM25Okapi(safe_docs)
+            self._build_tfidf(self._tokenized_docs)
+
+    def _build_tfidf(self, docs: List[List[str]]) -> None:
+        df: Counter = Counter()
+        for doc in docs:
+            for term in set(doc):
+                df[term] += 1
+
+        self._vocab = {term: idx for idx, term in enumerate(sorted(df.keys()))}
+        if not self._vocab:
+            return
+
+        n_docs = len(docs)
+        vocab_size = len(self._vocab)
+        idf = np.zeros(vocab_size, dtype=np.float64)
+        for term, idx in self._vocab.items():
+            idf[idx] = math.log((n_docs + 1.0) / (df[term] + 1.0)) + 1.0
+        self._idf = idf
+
+        mat = np.zeros((n_docs, vocab_size), dtype=np.float64)
+        for r, doc in enumerate(docs):
+            if not doc:
+                continue
+            tf = Counter(doc)
+            doc_len = float(len(doc))
+            for term, count in tf.items():
+                c = self._vocab[term]
+                mat[r, c] = (count / doc_len) * idf[c]
+            norm = np.linalg.norm(mat[r])
+            if norm > 0.0:
+                mat[r] /= norm
+        self._tfidf_matrix = mat
+
+    def _query_tfidf_scores(self, query_tokens: List[str]) -> np.ndarray:
+        n_docs = len(self.chunks)
+        if self._tfidf_matrix is None or self._idf is None or not self._vocab or not query_tokens:
+            return np.zeros(n_docs, dtype=np.float64)
+
+        q_vec = np.zeros(len(self._vocab), dtype=np.float64)
+        tf = Counter(query_tokens)
+        q_len = float(len(query_tokens))
+        for term, count in tf.items():
+            idx = self._vocab.get(term)
+            if idx is not None:
+                q_vec[idx] = (count / q_len) * self._idf[idx]
+
+        q_norm = np.linalg.norm(q_vec)
+        if q_norm == 0.0:
+            return np.zeros(n_docs, dtype=np.float64)
+        q_vec /= q_norm
+        return self._tfidf_matrix @ q_vec
+
+    @staticmethod
+    def _minmax_norm(arr: np.ndarray) -> np.ndarray:
+        if arr.size == 0:
+            return arr
+        max_v = float(np.max(arr))
+        min_v = float(np.min(arr))
+        if max_v <= min_v or max_v <= 0.0:
+            return np.zeros_like(arr)
+        return (arr - min_v) / (max_v - min_v)
+
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = 6,
+        min_overlap: int = 1,
+        min_tfidf: float = 0.04,
+    ) -> List[Tuple[ParsedChunk, float]]:
+        """
+        Returns up to `top_k` relevant (ParsedChunk, score) pairs sorted descending.
+        Filters out chunks that lack any meaningful lexical/TF-IDF signal so
+        out-of-corpus queries cleanly yield an empty list and trigger abstention.
+        """
+        if not self.chunks:
+            return []
+
+        q_tokens = _tokenize(query)
+        if not q_tokens:
+            return []
+
+        q_set = set(q_tokens)
+        bm25_raw = np.array(self._bm25.get_scores(q_tokens), dtype=np.float64) if self._bm25 else np.zeros(len(self.chunks))
+        tfidf_raw = self._query_tfidf_scores(q_tokens)
+
+        bm25_norm = self._minmax_norm(np.maximum(bm25_raw, 0.0))
+        tfidf_norm = self._minmax_norm(np.maximum(tfidf_raw, 0.0))
+
+        # Reciprocal rank fusion bonus for stable hybrid ranking
+        bm25_order = np.argsort(-bm25_raw)
+        tfidf_order = np.argsort(-tfidf_raw)
+        rrf = np.zeros(len(self.chunks), dtype=np.float64)
+        for rank, idx in enumerate(bm25_order):
+            rrf[idx] += 1.0 / (60.0 + rank + 1.0)
+        for rank, idx in enumerate(tfidf_order):
+            rrf[idx] += 1.0 / (60.0 + rank + 1.0)
+        rrf_norm = self._minmax_norm(rrf)
+
+        combined = 0.45 * bm25_norm + 0.45 * tfidf_norm + 0.10 * rrf_norm
+
+        candidates: List[Tuple[ParsedChunk, float]] = []
+        for idx, chunk in enumerate(self.chunks):
+            doc_set = set(self._tokenized_docs[idx])
+            overlap = len(q_set.intersection(doc_set))
+            if overlap < min_overlap or float(tfidf_raw[idx]) < min_tfidf:
+                continue
+            candidates.append((chunk, float(combined[idx]) + float(tfidf_raw[idx]) * 0.25))
+
+        candidates.sort(key=lambda item: -item[1])
+        return candidates[:top_k]
 
 
 class ResearchQuerySkill:
     """
-    Routes a natural-language question to the most relevant answer strategy:
-
-      - abstract      — research topic / aim / purpose
-      - methodology   — methods / approach / technique / training
-      - key_findings  — results / outcomes / performance / metrics
-      - conclusion    — conclusions / limitations / future work
-      - comparison    — compare / differ / improve / versus / vs / advantage
-      - fallback      — cross-field summary when no intent matches
+    Hybrid-retrieval grounded Q&A over uploaded papers with explicit abstention
+    and inline `[Paper, Sec, p.X]` citations.
     """
 
-    # ---------------------------------------------------------------------------
-    # Intent routing vocabulary
-    # ---------------------------------------------------------------------------
-
-    # Comparison intent — checked with short-circuit priority in _detect_intent
-    # so that "compare methodologies" resolves as comparison, not methodology.
-    _COMPARISON_PATTERN = re.compile(
-        r'\b(compar(?:e|ing|ison|isons?)|differ(?:ence|ences|ent|s)?|'
-        r'versus|vs\.?|'
-        r'introduc(?:e|es|ed|ing)|introduc(?:tion)?s?|'
-        r'improv(?:e|es|ed|ing|ement|ements?)|'
-        r'better\s+than|over(?:\s+bert|\s+gpt|\s+the\s+baseline)?|'
-        r'advantage[s]?|'
-        r'contrast(?:s|ing|ed)?|'
-        r'distinguish(?:es|ed|ing)?|'
-        r'between\s+(?:the\s+)?(?:two|these|those|papers?|models?|approaches?))\b',
+    _COMPARISON_HINTS = re.compile(
+        r'\b(compar(?:e|ing|ison)|differ(?:ence|ences|ent)?|versus|vs\.?|'
+        r'contradict(?:ion|s|ory)?|agree|consensus|disagree|conflict)\b',
         re.IGNORECASE,
     )
 
-    _INTENT_PATTERNS = [
-        (
-            "abstract",
-            re.compile(
-                r'\b(research question|topic|aim|objective|purpose|about|focus|'
-                r'investigat|study|address|problem|motivat)\b',
-                re.IGNORECASE,
-            ),
-        ),
-        (
-            "methodology",
-            re.compile(
-                r'\b(method|methodology|approach|technique|algorithm|model|'
-                r'framework|design|procedure|implement|experiment|train|dataset|'
-                r'data\s+collect|evaluat|tool|instrument)\b',
-                re.IGNORECASE,
-            ),
-        ),
-        (
-            "key_findings",
-            re.compile(
-                r'\b(findings?|results?|outcomes?|performances?|accuracy|'
-                r'metrics?|scores?|achiev|shows?|demonstrat|reports?|measur|'
-                r'compars?|outperforms?|significant|discovers?|observ)\b',
-                re.IGNORECASE,
-            ),
-        ),
-        (
-            "conclusion",
-            re.compile(
-                r'\b(conclusions?|recommends?|implications?|future|limitations?|'
-                r'suggests?|contribut|impacts?|takeaways?|lessons?|next\s+steps?)\b',
-                re.IGNORECASE,
-            ),
-        ),
-    ]
+    def __init__(self):
+        self.client, self.key_source, self.client_error = create_genai_client()
+        self.last_execution_mode = "fallback"
+        self.last_fallback_reason = self.client_error
+        self.last_model = MODEL_QA
 
-    # Human-readable labels used in formatted output
-    _SECTION_LABELS = {
-        "abstract":     "Research Question / Topic",
-        "methodology":  "Methodology",
-        "key_findings": "Key Findings",
-        "conclusion":   "Conclusion",
-    }
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
-    # Sections included in a comparison answer, in display order
-    _COMPARISON_SECTIONS = [
-        ("methodology",  "Methodology"),
-        ("key_findings", "Key Findings"),
-        ("conclusion",   "Conclusions & Contributions"),
-    ]
+    def answer_question(
+        self,
+        question: str,
+        paper_analyses: List[Union[PaperProfile, dict]],
+        chunks: Optional[List[ParsedChunk]] = None,
+        comparison_result: Optional[CrossPaperComparison] = None,
+    ) -> str:
+        """Returns the formatted Markdown grounded answer string."""
+        result = self.answer_question_structured(
+            question,
+            paper_analyses,
+            chunks=chunks,
+            comparison_result=comparison_result,
+        )
+        return self.format_markdown(question, result)
 
-    # Phrases that signal a contribution or differentiating claim within a sentence.
-    # Used by _extract_comparison_highlights to surface the most relevant sentences.
-    _CONTRIBUTION_SIGNALS = re.compile(
-        r'\b(we\s+(?:introduce|present|propose|show|demonstrate|find|achieve|'
-        r'improve|extend|outperform|train|develop)|'
-        r'unlike\s+(?:previous|prior|existing|bert|gpt|\w+)|'
-        r'in\s+contrast\s+to|compared\s+to|'
-        r'our\s+(?:model|approach|method|framework|results?|key|main)|'
-        r'the\s+(?:key|main|primary|novel|core)\s+(?:contribution|difference|'
-        r'improvement|advantage|innovation)|'
-        r'improves?\s+(?:over|upon)|'
-        r'outperforms?\s+(?:bert|gpt|roberta|prior|previous|existing|all)|'
-        r'better\s+than|superior\s+to|'
-        r'does\s+not\s+(?:use|require|rely)|'
-        r'removes?|replaces?|eliminates?|avoids?)\b',
-        re.IGNORECASE,
-    )
-
-    # ---------------------------------------------------------------------------
-    # Public interface
-    # ---------------------------------------------------------------------------
-
-    def answer_question(self, question: str, paper_analyses: list) -> str:
+    def answer_question_structured(
+        self,
+        question: str,
+        paper_analyses: List[Union[PaperProfile, dict]],
+        chunks: Optional[List[ParsedChunk]] = None,
+        comparison_result: Optional[CrossPaperComparison] = None,
+        top_k: int = 6,
+    ) -> GroundedAnswer:
         """
-        Answers a natural-language question using pre-extracted paper analyses.
-
-        Args:
-            question (str): The user's question.
-            paper_analyses (list): List of analysis dicts from PDFAnalysisAgent.
-
-        Returns:
-            str: A formatted markdown answer.
+        Retrieves relevant chunks via local hybrid retrieval and produces a
+        GroundedAnswer with inline `[Paper, Sec, p.X]` citations or explicit
+        abstention when evidence is missing.
         """
         if not question or not question.strip():
-            return "_Please enter a question._"
-
-        if not paper_analyses:
-            return "_No paper analyses are available to answer from._"
-
-        intent = self._detect_intent(question)
-
-        if intent == "comparison":
-            return self._answer_comparison(question, paper_analyses)
-        elif intent:
-            return self._answer_from_section(question, intent, paper_analyses)
-        else:
-            return self._answer_cross_section(question, paper_analyses)
-
-    # ---------------------------------------------------------------------------
-    # Intent detection
-    # ---------------------------------------------------------------------------
-
-    def _detect_intent(self, question: str) -> str | None:
-        """
-        Returns the best-matching intent key, or None if no pattern matches.
-
-        Comparison is checked first with short-circuit priority: if any comparison
-        keyword appears in the question, comparison wins regardless of how many
-        methodology/findings keywords also appear.  This ensures questions like
-        "how do their methodologies differ?" resolve as comparison, not methodology.
-
-        For all other intents, the pattern that produces the most matches wins.
-        """
-        # Short-circuit: any comparison signal takes priority
-        if self._COMPARISON_PATTERN.search(question):
-            return "comparison"
-
-        best_intent = None
-        best_count = 0
-
-        for intent, pattern in self._INTENT_PATTERNS:
-            matches = pattern.findall(question)
-            if len(matches) > best_count:
-                best_count = len(matches)
-                best_intent = intent
-
-        return best_intent
-
-    # ---------------------------------------------------------------------------
-    # Comparison answer
-    # ---------------------------------------------------------------------------
-
-    def _answer_comparison(self, question: str, paper_analyses: list) -> str:
-        """
-        Produces a side-by-side comparison of all papers across methodology,
-        key findings, and conclusions.
-
-        Structure:
-          1. Question header
-          2. For each compared section: per-paper content blocks
-          3. For exactly two papers: explicit "Key Differences" bullet list
-             derived from contribution-signal sentence extraction
-          4. For 3+ papers: a high-level summary note instead of pairwise diffs
-        """
-        lines = [f"**Question:** {question}\n"]
-        lines.append("---")
-
-        # ---- Section-by-section side-by-side breakdown ----------------------
-        for section_key, section_label in self._COMPARISON_SECTIONS:
-            lines.append(f"## {section_label}\n")
-
-            for paper in paper_analyses:
-                title = paper.get("title", "Untitled Paper")
-                content = paper.get(section_key, "").strip()
-
-                if not content or content == "Not Found":
-                    lines.append(f"**{title}**\n_Not extracted._\n")
-                    continue
-
-                # Show up to 500 chars per paper per section — enough context
-                # for a comparison without overwhelming the reader
-                display = (
-                    content if len(content) <= 500
-                    else content[:500].rsplit(" ", 1)[0] + "…"
-                )
-                lines.append(f"**{title}**\n{display}\n")
-
-            lines.append("---")
-
-        # ---- Key differences / contributions --------------------------------
-        if len(paper_analyses) == 2:
-            lines.append("## Key Differences & Contributions\n")
-            diff_bullets = self._extract_pairwise_highlights(
-                paper_analyses[0], paper_analyses[1]
-            )
-            if diff_bullets:
-                lines.extend(diff_bullets)
-            else:
-                lines.append(
-                    "_No explicit contribution or differentiating sentences "
-                    "were detected — refer to the section breakdowns above._"
-                )
-
-        elif len(paper_analyses) > 2:
-            lines.append("## Contributions Summary\n")
-            lines.append(
-                "_Comparing more than two papers — per-paper contribution "
-                "highlights are shown below._\n"
-            )
-            for paper in paper_analyses:
-                title = paper.get("title", "Untitled Paper")
-                highlights = self._extract_single_paper_highlights(paper)
-                if highlights:
-                    lines.append(f"**{title}**")
-                    lines.extend(highlights)
-                    lines.append("")
-
-        return "\n".join(lines)
-
-    # ---------------------------------------------------------------------------
-    # Contribution / highlight extraction helpers
-    # ---------------------------------------------------------------------------
-
-    def _extract_single_paper_highlights(self, paper: dict) -> list[str]:
-        """
-        Extracts up to 3 sentences from a single paper's methodology, findings,
-        and conclusion fields that contain contribution-signal phrases.
-        Returns a list of markdown bullet strings.
-        """
-        combined_text = " ".join([
-            paper.get("methodology",  "") or "",
-            paper.get("key_findings", "") or "",
-            paper.get("conclusion",   "") or "",
-        ])
-
-        return self._highlight_sentences(combined_text, max_sentences=3)
-
-    def _extract_pairwise_highlights(
-        self, paper_a: dict, paper_b: dict
-    ) -> list[str]:
-        """
-        For a two-paper comparison, extracts contribution-signal sentences from
-        each paper and labels them so the reader can see what each paper claims
-        as its own advance.
-
-        Returns a list of markdown bullet strings interleaved by paper.
-        """
-        bullets = []
-
-        for paper in (paper_a, paper_b):
-            title = paper.get("title", "Untitled Paper")
-            highlights = self._extract_single_paper_highlights(paper)
-            if highlights:
-                bullets.append(f"**{title}:**")
-                bullets.extend(highlights)
-                bullets.append("")
-
-        return bullets
-
-    def _highlight_sentences(self, text: str, max_sentences: int = 3) -> list[str]:
-        """
-        Splits text into sentences, filters to those containing a contribution
-        signal, and returns up to max_sentences as markdown bullet strings.
-
-        Uses a simple sentence splitter that avoids breaking on abbreviations
-        by requiring the next token to start with a capital letter.
-        """
-        if not text or text.strip() == "Not Found":
-            return []
-
-        sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z])', text.strip())
-
-        selected = []
-        for sentence in sentences:
-            sentence = sentence.strip()
-            if (
-                len(sentence) > 40
-                and self._CONTRIBUTION_SIGNALS.search(sentence)
-            ):
-                # Trim very long sentences to keep bullets scannable
-                display = (
-                    sentence if len(sentence) <= 200
-                    else sentence[:200].rsplit(" ", 1)[0] + "…"
-                )
-                selected.append(f"- {display}")
-                if len(selected) >= max_sentences:
-                    break
-
-        return selected
-
-    # ---------------------------------------------------------------------------
-    # Focused single-section answer (unchanged from original)
-    # ---------------------------------------------------------------------------
-
-    def _answer_from_section(
-        self, question: str, section: str, paper_analyses: list
-    ) -> str:
-        """
-        Builds an answer by extracting the target section from each paper
-        and composing a per-paper response block.
-        """
-        label = self._SECTION_LABELS[section]
-        lines = [f"**Question:** {question}\n"]
-        lines.append(f"_Answering from the **{label}** section of each paper._\n")
-        lines.append("---")
-
-        any_content = False
-
-        for paper in paper_analyses:
-            title = paper.get("title", "Untitled Paper")
-            content = paper.get(section, "").strip()
-
-            if not content or content == "Not Found":
-                lines.append(f"**{title}**\n_This section was not extracted for this paper._\n")
-                continue
-
-            any_content = True
-            display = content if len(content) <= 600 else content[:600].rsplit(" ", 1)[0] + "…"
-            lines.append(f"**{title}**\n{display}\n")
-
-        if not any_content:
-            lines.append(
-                "_None of the uploaded papers had extractable content "
-                f"in the {label} section._"
+            return GroundedAnswer(
+                answer="Please enter a question.",
+                abstained=True,
+                abstention_reason="Empty question.",
+                execution_mode="fallback",
             )
 
-        return "\n".join(lines)
+        corpus_chunks = list(chunks or [])
+        if not corpus_chunks and paper_analyses:
+            corpus_chunks = self._chunks_from_analyses(paper_analyses)
 
-    # ---------------------------------------------------------------------------
-    # Cross-section fallback answer (unchanged from original)
-    # ---------------------------------------------------------------------------
+        if not corpus_chunks:
+            self.last_execution_mode = "fallback"
+            self.last_fallback_reason = "No parsed chunks or paper analyses available."
+            return GroundedAnswer(
+                answer="I cannot answer this question because no analyzed paper content is available.",
+                abstained=True,
+                abstention_reason="Empty corpus.",
+                execution_mode="fallback",
+            )
 
-    def _answer_cross_section(self, question: str, paper_analyses: list) -> str:
-        """
-        When no single section clearly matches the question, produces a compact
-        per-paper summary hitting all four sections.
-        """
-        lines = [f"**Question:** {question}\n"]
-        lines.append(
-            "_No specific section matched your question — showing a full summary "
-            "of each paper._\n"
+        retriever = HybridChunkRetriever(corpus_chunks)
+        hits = retriever.retrieve(question, top_k=top_k)
+
+        if not hits:
+            self.last_execution_mode = "gemini" if self.client else "fallback"
+            self.last_fallback_reason = None
+            return GroundedAnswer(
+                answer=(
+                    "Insufficient evidence: none of the uploaded papers contain matching evidence "
+                    f"to answer \"{question.strip()}\"."
+                ),
+                abstained=True,
+                abstention_reason="No retrieved chunks met the minimum lexical and TF-IDF relevance threshold.",
+                citations=[],
+                execution_mode="gemini" if self.client else "fallback",
+            )
+
+        self.last_execution_mode = "fallback"
+        self.last_fallback_reason = self.client_error or "Gemini client unavailable"
+        self.last_model = MODEL_QA
+
+        if self.client:
+            try:
+                grounded = self._call_gemini_qa(
+                    question=question,
+                    hits=hits,
+                    comparison_result=comparison_result,
+                )
+                if grounded is not None:
+                    grounded = self._sanitize_citations(grounded, corpus_chunks)
+                    grounded.execution_mode = "gemini"
+                    self.last_execution_mode = "gemini"
+                    self.last_fallback_reason = None
+                    return grounded
+                self.last_fallback_reason = "Gemini returned an empty GroundedAnswer payload."
+            except Exception as exc:
+                self.last_fallback_reason = str(exc)
+                print(f"Gemini-powered Q&A failed: {exc}. Falling back to local extractive Q&A.")
+
+        return self._fallback_answer(question, hits, comparison_result)
+
+    # ------------------------------------------------------------------
+    # Gemini grounded Q&A
+    # ------------------------------------------------------------------
+
+    def _call_gemini_qa(
+        self,
+        *,
+        question: str,
+        hits: List[Tuple[ParsedChunk, float]],
+        comparison_result: Optional[CrossPaperComparison],
+    ) -> Optional[GroundedAnswer]:
+        evidence_blocks = []
+        for idx, (chunk, score) in enumerate(hits, start=1):
+            evidence_blocks.append(
+                f"[Evidence {idx}] Paper: {chunk.paper_title} | Section: {chunk.section} | Page: {chunk.page_number} | Relevance: {score:.3f}\n"
+                f"{chunk.text}"
+            )
+
+        comp_block = ""
+        if comparison_result and self._COMPARISON_HINTS.search(question):
+            comp_block = (
+                "\n\n=== Cross-Paper Comparison Summary ===\n"
+                + comparison_result.model_dump_json(indent=2)[:4000]
+            )
+
+        prompt = (
+            "You are a strictly grounded scientific research assistant.\n"
+            "Answer the user's question ONLY using the retrieved evidence chunks below.\n"
+            "Rules:\n"
+            "1. Cite every factual statement inline using the exact format `[Paper Title, Section, p.X]`, "
+            "matching the Paper, Section, and Page metadata on each chunk.\n"
+            "2. If the retrieved evidence does NOT contain enough information to answer the question reliably, "
+            "you MUST abstain: set `abstained=true`, explain what is missing in `abstention_reason`, and "
+            "clearly state in `answer` that the uploaded papers do not provide sufficient evidence.\n"
+            "3. Never fabricate numbers, citations, or claims not present in the evidence.\n\n"
+            f"Question: {question}\n\n"
+            "=== Retrieved Evidence Chunks ===\n"
+            + "\n\n".join(evidence_blocks)
+            + comp_block
         )
-        lines.append("---")
 
-        for paper in paper_analyses:
-            title = paper.get("title", "Untitled Paper")
-            lines.append(f"### {title}\n")
+        response = generate_with_backoff(
+            self.client,
+            model=MODEL_QA,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=GroundedAnswer,
+                temperature=0.0,
+            ),
+        )
+        return response.parsed
 
-            for section, label in self._SECTION_LABELS.items():
-                content = paper.get(section, "").strip()
-                if content and content != "Not Found":
-                    display = (
-                        content if len(content) <= 300
-                        else content[:300].rsplit(" ", 1)[0] + "…"
+    def _sanitize_citations(
+        self, grounded: GroundedAnswer, corpus_chunks: List[ParsedChunk]
+    ) -> GroundedAnswer:
+        valid_pairs = {(c.paper_title, c.page_number) for c in corpus_chunks}
+        valid_titles = {c.paper_title for c in corpus_chunks}
+        verified: List[CitationRef] = []
+        for ref in grounded.citations:
+            if (ref.paper_title, ref.page_number) in valid_pairs or ref.paper_title in valid_titles:
+                verified.append(ref)
+        grounded.citations = verified
+        return grounded
+
+    # ------------------------------------------------------------------
+    # Deterministic extractive fallback + virtual chunk adapter
+    # ------------------------------------------------------------------
+
+    def _chunks_from_analyses(
+        self, paper_analyses: List[Union[PaperProfile, dict]]
+    ) -> List[ParsedChunk]:
+        virtual: List[ParsedChunk] = []
+        for p_idx, item in enumerate(paper_analyses, start=1):
+            p = item if isinstance(item, PaperProfile) else PaperProfile(**item)
+            fields = [
+                ("Abstract", p.abstract),
+                ("Methodology", p.methodology),
+                ("Results & Findings", p.key_findings),
+                ("Limitations", p.limitations),
+                ("Conclusion", p.conclusion),
+            ]
+            for sec, val in fields:
+                if val and val != "Not Found":
+                    virtual.append(
+                        ParsedChunk(
+                            chunk_id=f"virt_{p_idx}_{sec}",
+                            paper_title=p.title or f"Paper {p_idx}",
+                            section=sec,
+                            page_number=1,
+                            text=val,
+                        )
                     )
-                    lines.append(f"**{label}:** {display}\n")
+            for c_idx, cl in enumerate(p.claims, start=1):
+                virtual.append(
+                    ParsedChunk(
+                        chunk_id=f"virt_{p_idx}_cl_{c_idx}",
+                        paper_title=p.title or f"Paper {p_idx}",
+                        section=cl.section,
+                        page_number=cl.page_number,
+                        text=cl.claim_text,
+                    )
+                )
+        return virtual
 
-        return "\n".join(lines)
+    def _fallback_answer(
+        self,
+        question: str,
+        hits: List[Tuple[ParsedChunk, float]],
+        comparison_result: Optional[CrossPaperComparison],
+    ) -> GroundedAnswer:
+        q_tokens = set(_tokenize(question))
+        best_snippets: List[str] = []
+        citations: List[CitationRef] = []
+        seen_cite_keys = set()
+
+        for chunk, _ in hits[:4]:
+            body = re.sub(r'(?m)^##\s+.*$', '', chunk.text).strip()
+            sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])', body)
+            scored_sents = []
+            for s in sentences:
+                s_clean = re.sub(r'\s+', ' ', s).strip()
+                if len(s_clean) < 15:
+                    continue
+                overlap = len(q_tokens.intersection(set(_tokenize(s_clean))))
+                scored_sents.append((overlap, s_clean))
+            scored_sents.sort(key=lambda x: -x[0])
+
+            chosen = scored_sents[0][1] if scored_sents else re.sub(r'\s+', ' ', body)[:320]
+            cite_tag = f"[{chunk.paper_title}, {chunk.section}, p.{chunk.page_number}]"
+            best_snippets.append(f"- {chosen} {cite_tag}")
+
+            ckey = (chunk.paper_title, chunk.section, chunk.page_number)
+            if ckey not in seen_cite_keys:
+                seen_cite_keys.add(ckey)
+                citations.append(
+                    CitationRef(
+                        paper_title=chunk.paper_title,
+                        section=chunk.section,
+                        page_number=chunk.page_number,
+                    )
+                )
+
+        if not best_snippets:
+            return GroundedAnswer(
+                answer="Insufficient evidence in the uploaded papers to answer this question.",
+                abstained=True,
+                abstention_reason="No extractable sentences matched the query.",
+                citations=[],
+                execution_mode="fallback",
+            )
+
+        extra_comp = ""
+        if comparison_result and self._COMPARISON_HINTS.search(question) and comparison_result.findings:
+            comp_lines = [
+                f"- **{f.classification} ({f.topic})**: {f.summary}"
+                for f in comparison_result.findings[:3]
+            ]
+            extra_comp = "\n\n**Cross-Paper Comparison Highlights:**\n" + "\n".join(comp_lines)
+
+        answer_text = "Based on the retrieved sections from the uploaded papers:\n" + "\n".join(best_snippets) + extra_comp
+        return GroundedAnswer(
+            answer=answer_text,
+            abstained=False,
+            citations=citations,
+            execution_mode="fallback",
+        )
+
+    def format_markdown(self, question: str, result: GroundedAnswer) -> str:
+        header = f"**Question:** {question}\n\n---\n\n"
+        if result.abstained:
+            reason = f"\n\n*Reason:* {result.abstention_reason}" if result.abstention_reason else ""
+            return f"{header}> **Abstained (Insufficient Grounded Evidence)**\n>\n> {result.answer}{reason}"
+
+        cite_footer = ""
+        if result.citations:
+            unique = []
+            seen = set()
+            for c in result.citations:
+                key = (c.paper_title, c.section, c.page_number)
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(f"- `{c.paper_title}` — {c.section}, p.{c.page_number}")
+            cite_footer = "\n\n**Verified Sources:**\n" + "\n".join(unique)
+
+        return f"{header}{result.answer}{cite_footer}"
