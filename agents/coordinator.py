@@ -1,93 +1,137 @@
 """
 Coordinator Agent for PaperTrail AI.
 
-Orchestrates the multi-agent system by receiving requests, delegating PDF analysis,
-comparison, and synthesis tasks to their respective agents, and returning the final results.
+Orchestrates provenance-preserving PDF parsing, single-call PaperProfile extraction,
+cross-paper comparison, and typed synthesis reporting.
 """
 
 import os
+from typing import List
 
-try:
-    from google.antigravity import Agent
-    HAS_ANTIGRAVITY = True
-except ImportError:
-    # Pure Python fallback Mock class to allow standalone execution on Windows ARM64
-    # without the google-antigravity package installed.
-    class Agent:
-        def __init__(self, *args, **kwargs):
-            pass
-    HAS_ANTIGRAVITY = False
-
-# Import local modules for parser and agents
-from utils.pdf_parser import extract_text_from_pdf
+from utils.llm_client import BaseAgent
+from utils.pdf_parser import ParsedChunk, ParsedDocument, parse_pdf_to_chunks
+from utils.schemas import CrossPaperComparison, PaperProfile, SynthesisReport
 from agents.pdf_agent import PDFAnalysisAgent
 from agents.comparison_agent import ComparisonAgent
 from agents.synthesis_agent import SynthesisAgent
 
-class PaperTrailCoordinator(Agent):
+
+class PaperTrailCoordinator(BaseAgent):
     """
-    PaperTrailCoordinator manages the overall document workflow:
-    1. Parsing PDF files to extract text.
-    2. Analyzing each document individually using PDFAnalysisAgent.
-    3. Comparing the documents pairwise using ComparisonAgent.
-    4. Synthesizing the comparison details and analyses into a final report using SynthesisAgent.
+    PaperTrailCoordinator manages the end-to-end research synthesis workflow:
+    1. Parse each PDF into provenance-tagged chunks (`paper_title`, `section`, `page_number`).
+    2. Extract a typed `PaperProfile` per PDF via `PDFAnalysisAgent` (gemini-3.5-flash-lite).
+    3. Compare `PaperProfile`s via `ComparisonAgent` (gemini-3.8-flash).
+    4. Synthesize the final `SynthesisReport` via `SynthesisAgent` (gemini-3.8-flash).
     """
 
     def __init__(self, *args, **kwargs):
-        """
-        Initializes the coordinator and instantiates the sub-agents,
-        passing configuration parameters down to remain compatible with
-        the Google Antigravity SDK architecture.
-        """
         super().__init__(*args, **kwargs)
-
-        # Instantiate child agents
         self.analysis_agent = PDFAnalysisAgent(*args, **kwargs)
         self.comparison_agent = ComparisonAgent(*args, **kwargs)
         self.synthesis_agent = SynthesisAgent(*args, **kwargs)
 
+        self.parsed_documents: List[ParsedDocument] = []
+        self.all_chunks: List[ParsedChunk] = []
+        self.paper_profiles: List[PaperProfile] = []
+        self.paper_analyses: List[dict] = []
+        self.comparison_result: CrossPaperComparison | None = None
+        self.synthesis_report: SynthesisReport | None = None
+        self.execution_status: dict = {}
+
     def analyze_papers(self, pdf_paths: list) -> str:
         """
-        Coordinates the parsing, analysis, comparison, and report generation processes
-        for a list of PDF documents.
-
-        Args:
-            pdf_paths (list): A list of paths (strings) to PDF files to analyze.
+        Coordinates parsing, extraction, comparison, and synthesis for `pdf_paths`.
 
         Returns:
-            str: A formatted markdown synthesis report summarizing the documents.
+            str: Rendered Markdown synthesis report.
         """
-        # Handle cases where no files are provided
-        if not pdf_paths:
-            return "# PaperTrail AI - Document Synthesis Report\n\nNo PDF files were provided for analysis."
-
-        # List to collect analysis results for each paper.
-        # Also stored on self so the caller (app.py) can read it via
-        # coordinator.paper_analyses without us returning a second value.
-        paper_analyses = []
+        self.parsed_documents = []
+        self.all_chunks = []
+        self.paper_profiles = []
         self.paper_analyses = []
+        self.comparison_result = None
+        self.synthesis_report = None
 
-        # Process each document
+        if not pdf_paths:
+            self.execution_status = {
+                "overall_mode": "fallback",
+                "key_source": getattr(self.analysis_agent, "key_source", None),
+                "stages": {},
+                "reasons": ["No PDF files were provided for analysis."],
+            }
+            return "# PaperTrail AI — Document Synthesis Report\n\nNo PDF files were provided for analysis."
+
+        extraction_stages = []
+
         for path in pdf_paths:
-            # 1. Parse PDF file to extract text
-            extracted_text = extract_text_from_pdf(path)
+            parsed_doc = parse_pdf_to_chunks(path)
+            self.parsed_documents.append(parsed_doc)
+            self.all_chunks.extend(parsed_doc.chunks)
 
-            # 2. Analyze the extracted text using the PDF Analysis Agent
-            analysis = self.analysis_agent.analyze_text(extracted_text)
+            profile = self.analysis_agent.analyze_document(parsed_doc)
+            if not profile.title or profile.title == "Not Found":
+                profile.title = parsed_doc.paper_title or os.path.basename(path)
 
-            # 3. Fallback: If no title was found by the agent, default to the file name
-            if analysis.get("title") == "Not Found" or not analysis.get("title"):
-                analysis["title"] = os.path.basename(path)
+            self.paper_profiles.append(profile)
+            self.paper_analyses.append(profile.model_dump())
 
-            # Append the analysis results to both the local list and the instance
-            # attribute so app.py can access it via coordinator.paper_analyses
-            paper_analyses.append(analysis)
-            self.paper_analyses.append(analysis)
+            extraction_stages.append({
+                "paper": profile.title,
+                "mode": getattr(self.analysis_agent, "last_execution_mode", "fallback"),
+                "model": getattr(self.analysis_agent, "last_model", None),
+                "reason": getattr(self.analysis_agent, "last_fallback_reason", None),
+                "chunks": len(parsed_doc.chunks),
+            })
 
-        # 4. Compare all analyzed papers using the Comparison Agent
-        comparison_results = self.comparison_agent.compare_papers(paper_analyses)
+        comparison_result = self.comparison_agent.compare_papers(self.paper_profiles)
+        self.comparison_result = comparison_result
+        comparison_stage = {
+            "mode": getattr(self.comparison_agent, "last_execution_mode", "fallback"),
+            "model": getattr(self.comparison_agent, "last_model", None),
+            "reason": getattr(self.comparison_agent, "last_fallback_reason", None),
+        }
 
-        # 5. Synthesize comparison results and individual analyses into a final report
-        final_report = self.synthesis_agent.generate_report(comparison_results, paper_analyses)
+        synthesis_report = self.synthesis_agent.generate_report(
+            comparison_result, self.paper_profiles
+        )
+        self.synthesis_report = synthesis_report
+        synthesis_stage = {
+            "mode": getattr(self.synthesis_agent, "last_execution_mode", "fallback"),
+            "model": getattr(self.synthesis_agent, "last_model", None),
+            "reason": getattr(self.synthesis_agent, "last_fallback_reason", None),
+        }
 
-        return final_report
+        active_modes = [s["mode"] for s in extraction_stages] + [
+            stage["mode"]
+            for stage in (comparison_stage, synthesis_stage)
+            if stage["mode"] != "skipped"
+        ]
+        if active_modes and all(m == "gemini" for m in active_modes):
+            overall_mode = "gemini"
+        elif any(m == "gemini" for m in active_modes):
+            overall_mode = "partial"
+        else:
+            overall_mode = "fallback"
+
+        reasons = []
+        for s in extraction_stages:
+            if s["mode"] == "fallback" and s["reason"]:
+                reasons.append(f"Extraction ({s['paper']}): {s['reason']}")
+        if comparison_stage["mode"] == "fallback" and comparison_stage["reason"]:
+            reasons.append(f"Comparison: {comparison_stage['reason']}")
+        if synthesis_stage["mode"] == "fallback" and synthesis_stage["reason"]:
+            reasons.append(f"Synthesis: {synthesis_stage['reason']}")
+
+        self.execution_status = {
+            "overall_mode": overall_mode,
+            "key_source": getattr(self.analysis_agent, "key_source", None),
+            "stages": {
+                "extraction": extraction_stages,
+                "comparison": comparison_stage,
+                "synthesis": synthesis_stage,
+            },
+            "reasons": reasons,
+        }
+
+        return synthesis_report.markdown_report
