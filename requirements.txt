@@ -1,4 +1,8 @@
 streamlit
 google-antigravity
 pypdf
+pymupdf
+pydantic
+python-dotenv
 google-genai
+rank-bm25
