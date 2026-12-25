@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 temp_uploads/
+
+# Local evaluation corpus
+/eval/corpus/

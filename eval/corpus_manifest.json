@@ -1,0 +1,46 @@
+{
+  "corpus_version": "1.0",
+  "domain": "Efficient Transformer Attention Mechanisms",
+  "documents": [
+    {
+      "document_id": "longformer",
+      "title": "Longformer: The Long-Document Transformer",
+      "split": "dev",
+      "path": "eval/corpus/dev/longformer.pdf",
+      "version": "arXiv v2",
+      "url": "https://arxiv.org/pdf/2004.05150v2",
+      "pages": 17,
+      "sha256": "053756b54e2d3462d4690b3aed489c962f17df7c3531865e47374c4a651f526c"
+    },
+    {
+      "document_id": "bigbird",
+      "title": "Big Bird: Transformers for Longer Sequences",
+      "split": "dev",
+      "path": "eval/corpus/dev/bigbird.pdf",
+      "version": "arXiv v2",
+      "url": "https://arxiv.org/pdf/2007.14062v2",
+      "pages": 42,
+      "sha256": "9dc448464532d61f084de6a224b84acf3b421142e05a40ebfb982b4eca5834a2"
+    },
+    {
+      "document_id": "nystromformer",
+      "title": "Nystromformer: A Nystrom-Based Algorithm for Approximating Self-Attention",
+      "split": "test",
+      "path": "eval/corpus/test/nystromformer.pdf",
+      "version": "arXiv v3",
+      "url": "https://arxiv.org/pdf/2102.03902v3",
+      "pages": 10,
+      "sha256": "a14aa7a0fb6143da3af2dfeeff18b2384d14b08b139169c11148c53425c3ce2e"
+    },
+    {
+      "document_id": "skyformer",
+      "title": "Skyformer: Remodel Self-Attention with Gaussian Kernel and Nystrom Method",
+      "split": "test",
+      "path": "eval/corpus/test/skyformer.pdf",
+      "version": "NeurIPS 2021 proceedings",
+      "url": "https://proceedings.neurips.cc/paper_files/paper/2021/file/10a7cdd970fe135cf4f7bb55c0e3b59f-Paper.pdf",
+      "pages": 14,
+      "sha256": "576a81bfeb8efe24005b9b7448374def0ef06b83485f7112773074cf66ed1ea6"
+    }
+  ]
+}
