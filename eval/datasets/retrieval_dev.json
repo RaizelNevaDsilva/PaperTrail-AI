@@ -1,0 +1,1011 @@
+{
+  "dataset_version": "1.0.0-dev",
+  "split": "dev",
+  "corpus_manifest": "eval/corpus_manifest.json",
+  "questions": [
+    {
+      "question_id": "dev_001",
+      "question": "What special input tokens does Longformer add to its vocabulary for HotpotQA, and which tokens receive global attention?",
+      "category": "direct_factual",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "For HotpotQA, Longformer adds six special tokens to its vocabulary—[q] and [/q] (question start and end), ⟨t⟩ and ⟨/t⟩ (paragraph title start and end), [s] (sentence), and [p]—and applies global attention to the question tokens, paragraph title start tokens, and sentence tokens.",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_001_ev_1",
+          "fact_group": "hotpotqa_tokens_and_global_attention",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 16,
+          "section_or_table": "Appendix D — Task specific model details (HotpotQA)",
+          "quote_or_cells": {
+            "quote": "where [q], [/q], ⟨t⟩, ⟨/t⟩, [s], [p] are special tokens representing, question start and end, paragraph title start and end, and sentence, respectively. The special tokens were added to the Longformer vocabulary and randomly initialized before task finetuning. For Longformer, we use global attention to question tokens, paragraph title start tokens as well as sentence tokens.",
+            "cells": []
+          },
+          "supported_claim": "Enumerates all six HotpotQA special tokens added to Longformer's vocabulary and specifies which tokens receive global attention.",
+          "match_anchors": [
+            "[q], [/q], ⟨t⟩, ⟨/t⟩, [s], [p] are special tokens",
+            "added to the Longformer vocabulary and randomly initialized before task finetuning",
+            "use global attention to question tokens, paragraph title start tokens as well as sentence tokens"
+          ]
+        },
+        {
+          "evidence_id": "dev_001_ev_2",
+          "fact_group": "hotpotqa_input_template_prefix",
+          "requirement": "optional",
+          "document_id": "longformer",
+          "pdf_page": 15,
+          "section_or_table": "Appendix D — Task specific model details (HotpotQA)",
+          "quote_or_cells": {
+            "quote": "We particularly use the following input format with special tokens: “[CLS] [q] question [/q] ⟨t⟩",
+            "cells": []
+          },
+          "supported_claim": "Provides the beginning of the formatted HotpotQA input sequence on the preceding page before wrapping onto page 16.",
+          "match_anchors": [
+            "“[CLS] [q] question [/q] ⟨t⟩",
+            "concatenate question and then all the 10 paragraphs in one long context"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "The full input template example starts on the last line of PDF page 15 and finishes on page 16; page 16 independently contains the full token list and global-attention specification."
+      ]
+    },
+    {
+      "question_id": "dev_002",
+      "question": "What three attention components are combined in Big Bird's sparse attention mechanism, and how do BIGBIRD-ITC and BIGBIRD-ETC differ in defining global tokens?",
+      "category": "direct_factual",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Big Bird combines (1) r random attention keys per query, (2) a sliding window of width w (attending to w/2 tokens on the left and w/2 tokens on the right), and (3) g global tokens that attend to and are attended by all tokens. In BIGBIRD-ITC (internal transformer construction), a subset of g existing input tokens is designated as global; in BIGBIRD-ETC (extended transformer construction), g additional global tokens (such as extra CLS tokens) are prepended to the sequence, expanding the attention matrix to (N + g) x (N + g).",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_002_ev_1",
+          "fact_group": "bigbird_attention_components_and_itc_etc",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 4,
+          "section_or_table": "Section 2 — BIGBIRD Architecture",
+          "quote_or_cells": {
+            "quote": "BIGBIRD-ITC: In internal transformer construction (ITC), we make some existing tokens “global”, which attend over the entire sequence. ... BIGBIRD-ETC: In extended transformer construction (ETC), we include additional “global” tokens such as CLS. Concretely, we add g global tokens that attend to all existing tokens. In our notation, this corresponds to creating a new matrix B ∈ [0, 1]^(N+g)×(N+g) ... The final attention mechanism for BIGBIRD (Fig. 1d) has all three of these properties: queries attend to r random keys, each query attends to w/2 tokens to the left of its location and w/2 to the right of its location and they contain g global tokens",
+            "cells": []
+          },
+          "supported_claim": "Defines Big Bird's three sparse-attention components (r, w, g) and contrasts BIGBIRD-ITC versus BIGBIRD-ETC.",
+          "match_anchors": [
+            "queries attend to r random keys, each query attends to w/2 tokens",
+            "BIGBIRD-ITC: In internal transformer construction (ITC), we make some existing tokens “global”",
+            "BIGBIRD-ETC: In extended transformer construction (ETC), we include additional “global” tokens"
+          ]
+        },
+        {
+          "evidence_id": "dev_002_ev_2",
+          "fact_group": "bigbird_figure1_diagram",
+          "requirement": "optional",
+          "document_id": "bigbird",
+          "pdf_page": 3,
+          "section_or_table": "Figure 1 caption",
+          "quote_or_cells": {
+            "quote": "Figure 1: Building blocks of the attention mechanism used in BIGBIRD. White color indicates absence of attention. (a) random attention with r = 2, (b) sliding window attention with w = 3 (c) global attention with g = 2. (d) the combined BIGBIRD model.",
+            "cells": []
+          },
+          "supported_claim": "Visual illustration caption of Big Bird's random, window, global, and combined attention blocks.",
+          "match_anchors": [
+            "random attention with r = 2, (b) sliding window attention with w = 3",
+            "global attention with g = 2. (d) the combined BIGBIRD model"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": []
+    },
+    {
+      "question_id": "dev_003",
+      "question": "Which human reference genome assembly and downstream genomic prediction tasks are evaluated in Big Bird's computational biology experiments?",
+      "category": "direct_factual",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Big Bird pretrains on the human reference genome (GRCh37) and evaluates on two downstream tasks: Promoter Region Prediction (classifying DNA fragments as promoter or non-promoter sequences) and Chromatin-Profile Prediction (predicting 919 chromatin profiles—690 transcription factor binding profiles, 125 DNase I sensitivity profiles, and 104 histone-mark profiles).",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_003_ev_1",
+          "fact_group": "grch37_genome_and_promoter_task",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 9,
+          "section_or_table": "Section 5 — Experiments: Genomics (Pre-training and MLM; Promoter Region Prediction)",
+          "quote_or_cells": {
+            "quote": "We learn contextual representation of these token on the human reference genome (GRCh37) using MLM objective. ... Promoter Region Prediction ... The corresponding machine learning task is to classify a given DNA fragment as promoter or non-promoter sequence.",
+            "cells": []
+          },
+          "supported_claim": "Identifies the GRCh37 human reference genome for pretraining and the Promoter Region Prediction downstream task.",
+          "match_anchors": [
+            "human reference genome (GRCh37)",
+            "Promoter Region Prediction",
+            "classify a given DNA fragment as promoter or non-promoter sequence"
+          ]
+        },
+        {
+          "evidence_id": "dev_003_ev_2",
+          "fact_group": "chromatin_profile_prediction_task",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 10,
+          "section_or_table": "Section 5 — Chromatin-Profile Prediction",
+          "quote_or_cells": {
+            "quote": "Chromatin-Profile Prediction ... The corresponding ML task is to predict, for a given non-coding region of DNA, these 919 chromatin-profile including 690 transcription factors (TF) binding profiles for 160 different TFs, 125 DNase I sensitivity (DHS) profiles and 104 histone-mark (HM) profiles.",
+            "cells": []
+          },
+          "supported_claim": "Identifies the Chromatin-Profile Prediction task and its breakdown across 919 chromatin profiles.",
+          "match_anchors": [
+            "Chromatin-Profile Prediction",
+            "919 chromatin-profile including 690 transcription factors (TF) binding profiles",
+            "125 DNase I sensitivity (DHS) profiles and 104 histone-mark (HM) profiles"
+          ]
+        },
+        {
+          "evidence_id": "dev_003_ev_3",
+          "fact_group": "chromatin_profile_prediction_task",
+          "requirement": "optional",
+          "document_id": "bigbird",
+          "pdf_page": 41,
+          "section_or_table": "Appendix F.2–F.3 & Figure 9",
+          "quote_or_cells": {
+            "quote": "predict the chromatin profile for a given non-coding region of the raw DNA sequences of GRCh37. ... predict 919 chromatin profile including 690 transcription factors (TF) binding profiles for 160 different TFs, 125 DNase I sensitivity (DHS) profiles and 104 histone-mark (HM) profiles",
+            "cells": []
+          },
+          "supported_claim": "Appendix F details confirming the GRCh37 genome and 919-profile Chromatin-Profile Prediction setup.",
+          "match_anchors": [
+            "919 chromatin profile including 690 transcription factors (TF)",
+            "raw DNA sequences of GRCh37"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Pages 9 and 10 are independently required because Promoter Region Prediction + GRCh37 appear on page 9 while Chromatin-Profile Prediction appears on page 10; page 41 serves as optional reinforcing evidence for GRCh37 and the 919 chromatin profiles."
+      ]
+    },
+    {
+      "question_id": "dev_004",
+      "question": "How does Longformer avoid starting from random weights when expanding its maximum sequence capacity beyond RoBERTa's 512-token ceiling?",
+      "category": "semantic_paraphrase",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Instead of randomly initializing new positional embeddings up to 4,096 tokens, Longformer initializes them by repeatedly copying RoBERTa's pretrained 512 position embeddings, which preserves RoBERTa's learned bias toward attending to local neighboring tokens everywhere except at the 512-token partition boundaries.",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_004_ev_1",
+          "fact_group": "copy_init_position_embeddings",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 6,
+          "section_or_table": "Section 5 — Position Embeddings",
+          "quote_or_cells": {
+            "quote": "To support longer documents, we add extra position embeddings to support up to position 4,096. To leverage RoBERTa’s pretrained weights, instead of randomly initializing the new position embeddings, we initialize them by copying the 512 position embeddings from RoBERTa multiple times as analysis of BERT’s attention heads shows a strong learned bias to attending to local context, including the previous or next token (Clark et al., 2019). Using the copy initialization preserves this local structure everywhere except at the partition boundaries.",
+            "cells": []
+          },
+          "supported_claim": "Explains repeated copy-initialization of RoBERTa's 512 position embeddings to preserve local attention structure.",
+          "match_anchors": [
+            "initialize them by copying the 512 position embeddings from RoBERTa multiple times",
+            "strong learned bias to attending to local context",
+            "preserves this local structure everywhere except at the partition boundaries"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": []
+    },
+    {
+      "question_id": "dev_005",
+      "question": "How do graph-theoretic concepts of rapid information flow and neighborhood clustering motivate Big Bird's combination of random and sliding-window connections, and why were those two mechanisms still insufficient on their own?",
+      "category": "semantic_paraphrase",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Viewing sparse attention as a graph-sparsification problem, Big Bird pairs (1) Erdős–Rényi random attention edges, which act as expanders with logarithmic shortest path lengths and rapid random-walk mixing time so information can flow quickly between distant nodes, with (2) sliding-window connections inspired by Watts–Strogatz small-world graphs, which provide a high clustering coefficient to capture locality of reference in NLP and genomics data. However, sanity-check experiments at length 512 showed that random keys (R), local windows (W), and their combination (R + W: 62.7 MLM / 85.1 SQuAD / 80.5 MNLI) fell short of full BERT-base (64.2 / 88.5 / 83.4), motivating the addition of global tokens.",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_005_ev_1",
+          "fact_group": "random_expander_fast_mixing",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 3,
+          "section_or_table": "Section 2 — BIGBIRD Architecture",
+          "quote_or_cells": {
+            "quote": "random graphs are expanders and can approximate complete graphs in a number of different contexts including in their spectral properties [80, 38]. ... Let us consider the simplest random graph construction, known as Erdős-Rényi model ... In such a random graph with just Θ~(n) edges, the shortest path between any two nodes is logarithmic in the number of nodes ... This property leads to a rapid mixing time for random walks in the grpah, which informally suggests that information can flow fast between any pair of nodes.",
+            "cells": []
+          },
+          "supported_claim": "Explains the expander, logarithmic path-length, and rapid-mixing motivation behind random attention connections.",
+          "match_anchors": [
+            "random graphs are expanders and can approximate complete graphs",
+            "rapid mixing time for random walks",
+            "shortest path between any two nodes is logarithmic"
+          ]
+        },
+        {
+          "evidence_id": "dev_005_ev_2",
+          "fact_group": "locality_clustering_and_insufficiency",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 4,
+          "section_or_table": "Section 2 & Table 1 (Building block comparison @512)",
+          "quote_or_cells": {
+            "quote": "clustering coefficient is a measure of locality of connectivity ... Simple Erdős-Rényi random graphs do not have a high clustering coefficient [84], but a class of random graphs, known as small world graphs, exhibit high clustering coefficient [94]. A particular model introduced by Watts and Strogatz [94] is of high relevance to us ... We found that random blocks and local window were insufficient in capturing all the context necessary to compete with the performance of BERT.",
+            "cells": [
+              {"row_label": "BERT-base", "column_label": "MLM", "value": "64.2"},
+              {"row_label": "BERT-base", "column_label": "SQuAD", "value": "88.5"},
+              {"row_label": "BERT-base", "column_label": "MNLI", "value": "83.4"},
+              {"row_label": "Random (R)", "column_label": "MLM", "value": "60.1"},
+              {"row_label": "Random (R)", "column_label": "SQuAD", "value": "83.0"},
+              {"row_label": "Random (R)", "column_label": "MNLI", "value": "80.2"},
+              {"row_label": "Window (W)", "column_label": "MLM", "value": "58.3"},
+              {"row_label": "Window (W)", "column_label": "SQuAD", "value": "76.4"},
+              {"row_label": "Window (W)", "column_label": "MNLI", "value": "73.1"},
+              {"row_label": "R + W", "column_label": "MLM", "value": "62.7"},
+              {"row_label": "R + W", "column_label": "SQuAD", "value": "85.1"},
+              {"row_label": "R + W", "column_label": "MNLI", "value": "80.5"}
+            ]
+          },
+          "supported_claim": "Explains Watts-Strogatz clustering for locality of reference and documents why R + W alone underperformed BERT-base before adding global tokens.",
+          "match_anchors": [
+            "clustering coefficient is a measure of locality of connectivity",
+            "Watts and Strogatz [94]",
+            "random blocks and local window were insufficient in capturing all the context",
+            "BERT-base 64.2 88.5 83.4",
+            "R + W 62.7 85.1 80.5"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Contains the verbatim source typo 'grpah' on bigbird page 3; anchors avoid that typo."
+      ]
+    },
+    {
+      "question_id": "dev_006",
+      "question": "What theoretical counterexample shows that sparse-attention transformers cannot match full quadratic attention using constant layer depth across all problems?",
+      "category": "semantic_paraphrase",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Big Bird presents Task 1 (furthest-vector search among n unit vectors): given unit vectors {u1, ..., un}, find for each vector u_j the vector u_{j*} maximizing ||u_k - u_j||_2^2 (equivalently minimizing inner product). Full attention solves this in O(1) layers by evaluating all pairwise inner products, whereas under the Orthogonal Vector Conjecture (OVC) any sparse-attention transformer with O~(n) edges requires Omega~(n) layers.",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_006_ev_1",
+          "fact_group": "furthest_vector_ovc_counterexample",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 6,
+          "section_or_table": "Section 3.4 — Limitations",
+          "quote_or_cells": {
+            "quote": "We demonstrate a natural task which can be solved by the full attention mechanism in O(1)-layers. However, under standard complexity theoretic assumptions, this problem requires Ω~(n)-layers for any sparse attention layers with O~(n) edges (not just BIGBIRD). ... Task 1. Given n unit vectors {u1, . . . , un}, find f(u1, . . . , un) → (u1*, . . . , un*) where for a fixed j ∈ [n], we define j* = arg max_k ||uk − uj||_2^2. ... The impossibility for sparse-attention follows from hardness results stemming from Orthogonal Vector Conjecture(OVC)",
+            "cells": []
+          },
+          "supported_claim": "Defines the furthest-vector task and establishes the O(1) vs. Omega~(n) layer separation under OVC.",
+          "match_anchors": [
+            "Task 1. Given n unit vectors {u1, . . . , un}",
+            "solved by the full attention mechanism in O(1)-layers",
+            "Orthogonal Vector Conjecture(OVC)"
+          ]
+        },
+        {
+          "evidence_id": "dev_006_ev_2",
+          "fact_group": "appendix_c_lower_bound_proof",
+          "requirement": "optional",
+          "document_id": "bigbird",
+          "pdf_page": 28,
+          "section_or_table": "Appendix C — Limitations",
+          "quote_or_cells": {
+            "quote": "Finally, we show that sparse attention mechanisms can not universally replace dense attention mechanisms, i.e. there is no free lunch.",
+            "cells": []
+          },
+          "supported_claim": "Introduces the full Appendix C proof of the sparse-attention depth lower bound.",
+          "match_anchors": [
+            "sparse attention mechanisms can not universally replace dense attention",
+            "there is no free lunch"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": []
+    },
+    {
+      "question_id": "dev_007",
+      "question": "In Longformer's controlled ablation on text8, how does changing the sliding window size across layers and adding dilation affect development BPC?",
+      "category": "methodology_numerical",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "On a small model trained for 150K steps with the Phase 1 configuration on text8, increasing window size from lower to higher layers (32 to 512) yields the best development BPC of 1.21, outperforming a fixed average window (w = 230, 1.23 Dev BPC) and decreasing window size (512 to 32, 1.24 Dev BPC). Adding dilation on 2 heads lowers Dev BPC from 1.21 (No Dilation) to 1.20.",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_007_ev_1",
+          "fact_group": "text8_window_and_dilation_ablation",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 6,
+          "section_or_table": "Table 4 & Section 4.2.2 — Ablation Study",
+          "quote_or_cells": {
+            "quote": "train each configuration for 150K steps with phase 1 configuration on a small model on text8, then report the BPC performance on the dev set.",
+            "cells": [
+              {"row_label": "Decreasing w (from 512 to 32)", "column_label": "Dev BPC", "value": "1.24"},
+              {"row_label": "Fixed w (= 230)", "column_label": "Dev BPC", "value": "1.23"},
+              {"row_label": "Increasing w (from 32 to 512)", "column_label": "Dev BPC", "value": "1.21"},
+              {"row_label": "No Dilation", "column_label": "Dev BPC", "value": "1.21"},
+              {"row_label": "Dilation on 2 heads", "column_label": "Dev BPC", "value": "1.20"}
+            ]
+          },
+          "supported_claim": "Links every Table 4 Dev BPC score to the corresponding layer-window/dilation variant and the 150K-step Phase 1 small-model text8 protocol.",
+          "match_anchors": [
+            "Decreasing w (from 512 to 32) 1.24",
+            "Fixed w (= 230) 1.23",
+            "Increasing w (from 32 to 512) 1.21",
+            "No Dilation 1.21",
+            "Dilation on 2 heads 1.20",
+            "phase 1 configuration on a small model on text8"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "In PyMuPDF's Markdown table finder (strategy='lines'), booktabs group rows concatenate left-column labels together before right-column values; in flattened page text, each row label directly precedes its Dev BPC value."
+      ]
+    },
+    {
+      "question_id": "dev_008",
+      "question": "In Big Bird's document classification experiments, what micro-averaged F1 scores does BIGBIRD achieve on Arxiv and Hyperpartisan compared with RoBERTa, and what fraction of each dataset exceeds 512 tokens?",
+      "category": "methodology_numerical",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Reported as micro-averaged F1: on Arxiv (Excess fraction = 1.00, meaning 100% of documents exceed 512 tokens), BIGBIRD achieves 92.31 versus 87.42 for RoBERTa; on Hyperpartisan (Excess fraction = 0.53, averaged over 5 runs), BIGBIRD achieves 92.2 ± 1.7 versus 87.8 ± 0.8 for RoBERTa.",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_008_ev_1",
+          "fact_group": "classification_f1_and_excess_fraction",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 36,
+          "section_or_table": "Table 15 — Classification results (Appendix E.4)",
+          "quote_or_cells": {
+            "quote": "Table 15: Classification results. We report the F1 micro-averaged score for all datasets. Experiments on smaller IMDb and Hyperpartisan datasets are repeated 5 times and the average performance is presented along with standard deviation.",
+            "cells": [
+              {"row_label": "Excess fraction", "column_label": "Arxiv [35]", "value": "1.00"},
+              {"row_label": "Excess fraction", "column_label": "Hyperpartisan [47]", "value": "0.53"},
+              {"row_label": "RoBERTa", "column_label": "Arxiv [35] (F1 micro-averaged)", "value": "87.42"},
+              {"row_label": "RoBERTa", "column_label": "Hyperpartisan [47] (F1 micro-averaged)", "value": "87.8 ± 0.8"},
+              {"row_label": "BIGBIRD", "column_label": "Arxiv [35] (F1 micro-averaged)", "value": "92.31"},
+              {"row_label": "BIGBIRD", "column_label": "Hyperpartisan [47] (F1 micro-averaged)", "value": "92.2 ± 1.7"}
+            ]
+          },
+          "supported_claim": "Grounds exact micro-averaged F1 scores, standard deviations, and >512-token excess fractions for Arxiv and Hyperpartisan.",
+          "match_anchors": [
+            "Excess fraction 0.14 0.04 1.00 0.90 0.53",
+            "RoBERTa 95.0 ± 0.2 71.75 87.42 67.07 87.8 ± 0.8",
+            "BIGBIRD 95.2 ± 0.2 72.16 92.31 69.30 92.2 ± 1.7",
+            "F1 micro-averaged score for all datasets"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Each numeric anchor corresponds to a single horizontal row of Table 15 across columns (IMDb, Yelp-5, Arxiv, Patents, Hyperpartisan); geometry verified via get_text('words')."
+      ]
+    },
+    {
+      "question_id": "dev_009",
+      "question": "In Longformer's WikiHop development-set ablations, how much does accuracy drop when separate global linear projections are removed, and when global attention itself is also removed?",
+      "category": "methodology_numerical",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Relative to the 5-epoch Longformer (seqlen: 4,096) baseline accuracy of 73.8, removing the separate linear projections for global attention (no linear proj.) drops accuracy to 72.2 (-1.6 points), and removing both the linear projections and global attention (no linear proj. no global atten.) drops accuracy to 65.5 (-8.3 points).",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_009_ev_1",
+          "fact_group": "wikihop_global_proj_ablation",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 9,
+          "section_or_table": "Table 10 & Section 6.5 — Ablations on WikiHop",
+          "quote_or_cells": {
+            "quote": "Table 10: WikiHop development set ablations. All results use Longformer-base, fine-tuned for five epochs with identical hyperparameters except where noted.",
+            "cells": [
+              {"row_label": "Longformer (seqlen: 4,096)", "column_label": "Accuracy / ∆", "value": "73.8"},
+              {"row_label": "Longformer (no linear proj.)", "column_label": "Accuracy / ∆", "value": "72.2 / -1.6"},
+              {"row_label": "Longformer (no linear proj. no global atten.)", "column_label": "Accuracy / ∆", "value": "65.5 / -8.3"}
+            ]
+          },
+          "supported_claim": "Documents the baseline 5-epoch WikiHop accuracy and the exact drops when removing global projections and global attention.",
+          "match_anchors": [
+            "Longformer (seqlen: 4,096) 73.8",
+            "Longformer (no linear proj.) 72.2 / -1.6",
+            "Longformer (no linear proj. no global atten.) 65.5 / -8.3"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": []
+    },
+    {
+      "question_id": "dev_010",
+      "question": "How do Longformer and Big Bird differ in their low-level GPU/TPU implementation strategies for computing sparse attention efficiently, and where does Big Bird still rely on gather operations?",
+      "category": "cross_paper_comparison",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Longformer implements three attention variants: loop (a memory-efficient PyTorch diagonal loop used only for testing), chunks (overlapping blocks of size w with overlap w/2 for non-dilated pretraining/finetuning, incurring 2x memory overhead), and Longformer-cuda (a custom GPU CUDA kernel implemented using TVM that supports dilation). Big Bird instead blockifies queries and keys into contiguous blocks of size b to exploit GPU/TPU coalesced memory operations: it computes sliding-window attention without gather operations by copying and circularly rolling the key-block tensor w times, and computes global attention directly from fixed global key blocks—however, Big Bird still resorts to gather operations for its random attention component (r = 3 blocks).",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_010_ev_1",
+          "fact_group": "longformer_implementations_overview",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 4,
+          "section_or_table": "Section 3.2 — Implementation",
+          "quote_or_cells": {
+            "quote": "loop is a memory efficient PyTorch implementation that supports dilation but is unusably slow and only used for testing; chunks only supports the non-dilated case and is used for the pretraining/finetuning setting; and cuda is our fully functioning highly optimized custom CUDA kernel implemented using TVM (Chen et al., 2018)",
+            "cells": []
+          },
+          "supported_claim": "Describes Longformer's three sparse-attention implementations (loop, chunks, and TVM-compiled CUDA kernel).",
+          "match_anchors": [
+            "loop is a memory efficient PyTorch implementation that supports dilation",
+            "chunks only supports the non-dilated case",
+            "custom CUDA kernel implemented using TVM"
+          ]
+        },
+        {
+          "evidence_id": "dev_010_ev_2",
+          "fact_group": "longformer_chunks_memory_overhead",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 13,
+          "section_or_table": "Appendix A — Implementation Details",
+          "quote_or_cells": {
+            "quote": "Longformer-chunks only supports the non-dilated case. It chunks Q and K into overlapping blocks of size w and overlap of size 1/2 w, multiplies the blocks, then mask out the diagonals. ... it consumes 2x the amount of memory a perfectly optimized implementation should consume",
+            "cells": []
+          },
+          "supported_claim": "Explains Longformer-chunks's overlapping-block mechanism and 2x memory overhead.",
+          "match_anchors": [
+            "chunks Q and K into overlapping blocks of size w and overlap of size 1 2w",
+            "consumes 2x the amount of memory a perfectly optimized implementation"
+          ]
+        },
+        {
+          "evidence_id": "dev_010_ev_3",
+          "fact_group": "bigbird_blockification_concept",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 30,
+          "section_or_table": "Appendix D — Implementation details (GPU/TPU and Sparsity)",
+          "quote_or_cells": {
+            "quote": "Hardware accelerators like GPUs and TPUs truly shine on coalesced memory operations which load blocks of contiguous bytes at once. ... we propose to first blockify the attention pattern ... Upon closer examination of window and global attention, we observe that we can compute these attention scores without using a gather operation.",
+            "cells": []
+          },
+          "supported_claim": "Explains Big Bird's contiguous blockification motivation and gather-free computation for window and global attention.",
+          "match_anchors": [
+            "coalesced memory operations which load blocks of contiguous bytes at once",
+            "blockify the attention pattern",
+            "compute these attention scores without using a gather operation"
+          ]
+        },
+        {
+          "evidence_id": "dev_010_ev_4",
+          "fact_group": "bigbird_random_gather_exception",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 32,
+          "section_or_table": "Appendix D — Implementation details & Figure 6 caption",
+          "quote_or_cells": {
+            "quote": "We “roll” each copy of key-block tensor incrementally along the first axis ... Finally, for the random attention, which is very small (r = 3 for all of our experiments), we resort to using gather ops (Fig. 4d). ... Figure 6: For the final orange columns, corresponding to random attentions, we need to use computationally inefficient gather operation.",
+            "cells": []
+          },
+          "supported_claim": "Documents rolled key-block tensors for window attention and confirms Big Bird still uses gather operations for random attention (r = 3).",
+          "match_anchors": [
+            "for the random attention, which is very small (r = 3 for all of our experiments), we resort to using gather ops",
+            "corresponding to random attentions, we need to use computationally inefficient gather operation"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Genuine multi-paper dependency verified: bigbird has 0 hits for TVM/Longformer-chunks/Longformer-cuda; longformer has 0 hits for blockify/coalesced."
+      ]
+    },
+    {
+      "question_id": "dev_011",
+      "question": "Compare the pretraining corpora, token counts, and average document lengths reported for continued MLM pretraining in Longformer versus Big Bird.",
+      "category": "cross_paper_comparison",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Both models pretrain on four datasets including Books, Stories, and Wikipedia, but differ in news source, token volume, and average document length: Longformer uses Books (0.5B tokens, avg 95.9K), English Wikipedia (2.1B, avg 506), Realnews (1.8B, avg 1.7K), and Stories (2.1B, avg 7.8K); Big Bird uses Books (1.0B tokens, avg 37K), CC-News (7.4B, avg 561), Stories (7.7B, avg 8.2K), and Wikipedia (3.1B, avg 592).",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_011_ev_1",
+          "fact_group": "longformer_pretraining_corpus_stats",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 15,
+          "section_or_table": "Table 13 — Pretraining data",
+          "quote_or_cells": {
+            "quote": null,
+            "cells": [
+              {"row_label": "Books (Zhu et al., 2015)", "column_label": "Tokens", "value": "0.5B"},
+              {"row_label": "Books (Zhu et al., 2015)", "column_label": "Avg doc len", "value": "95.9K"},
+              {"row_label": "English Wikipedia", "column_label": "Tokens", "value": "2.1B"},
+              {"row_label": "English Wikipedia", "column_label": "Avg doc len", "value": "506"},
+              {"row_label": "Realnews (Zellers et al., 2019)", "column_label": "Tokens", "value": "1.8B"},
+              {"row_label": "Realnews (Zellers et al., 2019)", "column_label": "Avg doc len", "value": "1.7K"},
+              {"row_label": "Stories (Trinh and Le, 2018)", "column_label": "Tokens", "value": "2.1B"},
+              {"row_label": "Stories (Trinh and Le, 2018)", "column_label": "Avg doc len", "value": "7.8K"}
+            ]
+          },
+          "supported_claim": "Provides Longformer's exact MLM pretraining sources, token counts, and average document lengths.",
+          "match_anchors": [
+            "Books (Zhu et al., 2015) 0.5B 95.9K",
+            "English Wikipedia 2.1B 506",
+            "Realnews (Zellers et al., 2019) 1.8B 1.7K",
+            "Stories (Trinh and Le, 2018) 2.1B 7.8K"
+          ]
+        },
+        {
+          "evidence_id": "dev_011_ev_2",
+          "fact_group": "longformer_pretraining_corpus_filtering",
+          "requirement": "optional",
+          "document_id": "longformer",
+          "pdf_page": 14,
+          "section_or_table": "Appendix C — Pretraining Data",
+          "quote_or_cells": {
+            "quote": "We additionally included one third of a subset of the Realnews dataset (Zellers et al., 2019) with documents longer than 1,200 tokens as well as one third of the Stories (Trinh and Le, 2018) corpus.",
+            "cells": []
+          },
+          "supported_claim": "Documents Longformer's >1,200-token subsampling on Realnews and Stories.",
+          "match_anchors": [
+            "one third of a subset of the Realnews dataset (Zellers et al., 2019) with documents longer than 1,200 tokens",
+            "one third of the Stories (Trinh and Le, 2018) corpus"
+          ]
+        },
+        {
+          "evidence_id": "dev_011_ev_3",
+          "fact_group": "bigbird_pretraining_corpus_stats",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 33,
+          "section_or_table": "Table 9 — Dataset used for pre training (Appendix E.1)",
+          "quote_or_cells": {
+            "quote": null,
+            "cells": [
+              {"row_label": "Books [110]", "column_label": "# tokens", "value": "1.0B"},
+              {"row_label": "Books [110]", "column_label": "Avg. doc len.", "value": "37K"},
+              {"row_label": "CC-News [34]", "column_label": "# tokens", "value": "7.4B"},
+              {"row_label": "CC-News [34]", "column_label": "Avg. doc len.", "value": "561"},
+              {"row_label": "Stories [89]", "column_label": "# tokens", "value": "7.7B"},
+              {"row_label": "Stories [89]", "column_label": "Avg. doc len.", "value": "8.2K"},
+              {"row_label": "Wikipedia", "column_label": "# tokens", "value": "3.1B"},
+              {"row_label": "Wikipedia", "column_label": "Avg. doc len.", "value": "592"}
+            ]
+          },
+          "supported_claim": "Provides Big Bird's exact MLM pretraining sources, token counts, and average document lengths.",
+          "match_anchors": [
+            "Books [110] 1.0B 37K",
+            "CC-News [34] 7.4B 561",
+            "Stories [89] 7.7B 8.2K",
+            "Wikipedia 3.1B 592"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Genuine multi-paper dependency verified: bigbird has 0 hits for Realnews/95.9K; longformer has 0 hits for CC-News/7.4B/7.7B."
+      ]
+    },
+    {
+      "question_id": "dev_012",
+      "question": "How do Longformer-base and BigBird-base (ITC and ETC) compare in their attention pattern parameters, batch sizes, learning rates, and warmup/decay schedules during continued MLM pretraining?",
+      "category": "cross_paper_comparison",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Both warm-start from RoBERTa at maximum sequence length 4,096: Longformer-base uses sliding-window attention of size 512 (without dilation in MLM pretraining and without random tokens), trained for 65K gradient updates with batch size 64, maximum learning rate 3e-5, 500-step linear warmup, and power-3 polynomial decay. BigBird-base configures BIGBIRD-ITC (b=64, g=2xb, w=3xb, r=3xb) and BIGBIRD-ETC (b=84, g=256, w=3xb, r=0), both trained with batch size 256, Adam learning rate 10^-4, 10,000-step linear warmup, and linear learning-rate decay.",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_012_ev_1",
+          "fact_group": "longformer_mlm_config",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 6,
+          "section_or_table": "Section 5 — Attention Pattern & Continued MLM Pretraining (+ Footnote 6)",
+          "quote_or_cells": {
+            "quote": "We use sliding window attention with window size of 512 ... Both models are trained for 65K gradient updates with sequences length 4,096, batch size 64 (2^18 tokens), maximum learning rate of 3e-5, linear warmup of 500 steps, followed by a power 3 polynomial decay. ... Adding dilation on a few heads as in §4.1 hurt performance",
+            "cells": []
+          },
+          "supported_claim": "Documents Longformer-base's MLM window pattern, sequence length, batch size, learning rate, and warmup/decay schedule.",
+          "match_anchors": [
+            "sliding window attention with window size of 512",
+            "trained for 65K gradient updates with sequences length 4,096, batch size 64",
+            "maximum learning rate of 3e-5, linear warmup of 500 steps, followed by a power 3 polynomial decay"
+          ]
+        },
+        {
+          "evidence_id": "dev_012_ev_2",
+          "fact_group": "bigbird_mlm_itc_etc_config",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 33,
+          "section_or_table": "Appendix E.1 — MLM Pretraining & Table 8",
+          "quote_or_cells": {
+            "quote": "In all experiments we use a learning rate warmup over the first 10,000 steps, and linear decay of the learning rate.",
+            "cells": [
+              {"row_label": "Block length, b", "column_label": "BIGBIRD-ITC", "value": "64"},
+              {"row_label": "Block length, b", "column_label": "BIGBIRD-ETC", "value": "84"},
+              {"row_label": "# of global token, g", "column_label": "BIGBIRD-ITC", "value": "2 × b"},
+              {"row_label": "# of global token, g", "column_label": "BIGBIRD-ETC", "value": "256"},
+              {"row_label": "Window length, w", "column_label": "BIGBIRD-ITC", "value": "3 × b"},
+              {"row_label": "Window length, w", "column_label": "BIGBIRD-ETC", "value": "3 × b"},
+              {"row_label": "# of random token, r", "column_label": "BIGBIRD-ITC", "value": "3 × b"},
+              {"row_label": "# of random token, r", "column_label": "BIGBIRD-ETC", "value": "0"},
+              {"row_label": "Max. sequence length", "column_label": "BIGBIRD-ITC", "value": "4096"},
+              {"row_label": "Max. sequence length", "column_label": "BIGBIRD-ETC", "value": "4096"},
+              {"row_label": "Batch size", "column_label": "BIGBIRD-ITC", "value": "256"},
+              {"row_label": "Batch size", "column_label": "BIGBIRD-ETC", "value": "256"},
+              {"row_label": "Optimizer", "column_label": "BIGBIRD-ITC", "value": "Adam"},
+              {"row_label": "Optimizer", "column_label": "BIGBIRD-ETC", "value": "Adam"},
+              {"row_label": "Learning rate", "column_label": "BIGBIRD-ITC", "value": "10^-4"},
+              {"row_label": "Learning rate", "column_label": "BIGBIRD-ETC", "value": "10^-4"}
+            ]
+          },
+          "supported_claim": "Documents BigBird-base's ITC/ETC block attention parameters, batch size, learning rate, and warmup/decay schedule.",
+          "match_anchors": [
+            "Block length, b 64 84",
+            "# of global token, g 2 × b 256",
+            "Window length, w 3 × b 3 × b",
+            "# of random token, r 3 × b 0",
+            "Batch size 256 256",
+            "learning rate warmup over the first 10,000 steps"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Training hardware was excluded from dev_012 because longformer.pdf does not report the GPU type/count used for continued MLM pretraining on page 6.",
+        "Genuine multi-paper dependency verified: bigbird has 0 hits for 65K; longformer has 0 hits for BIGBIRD-ITC/BIGBIRD-ETC."
+      ]
+    },
+    {
+      "question_id": "dev_013",
+      "question": "Compare how Longformer and Big Bird configure global attention, loss functions, datasets, and task hyperparameters for document classification (including IMDb and Hyperpartisan).",
+      "category": "cross_paper_comparison",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Longformer evaluates two document classification datasets (IMDB and Hyperpartisan, splitting Hyperpartisan 80/10/10 across 5 seeds), applies global attention to the [CLS] token (with no random tokens), and trains with binary cross-entropy loss, Adam, batch size 32, learning rate 3e-5, 15 epochs, and 0.1 linear warmup on a single RTX8000 GPU. Big Bird evaluates five classification datasets (IMDb, Yelp-5, Arxiv, Patents, Hyperpartisan) using BIGBIRD-ITC (b=64, g=2xb, w=3xb, r=3xb, max sequence length 4096) with cross-entropy loss on top of the first [CLS] token, and tunes dataset-specific settings on TPUv3 slices (for IMDb: batch 64, LR 1e-5, 40 epochs, 4x4 TPUv3; for Hyperpartisan: batch 32, LR 5e-6, 15 epochs, 4x2 TPUv3).",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_013_ev_1",
+          "fact_group": "longformer_classification_datasets_and_global",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 8,
+          "section_or_table": "Section 6.3 — Document Classification (+ Footnote 8)",
+          "quote_or_cells": {
+            "quote": "We evaluate on IMDB (Maas et al., 2011) and Hyperpartisan news detection (Kiesel et al., 2019) datasets. ... We use global attention on the [CLS] token. ... Footnote 8: For Hyperpartisan we split the training data into 80/10/10 train/dev/test sets, and report mean F1 across five seeds.",
+            "cells": []
+          },
+          "supported_claim": "Establishes Longformer's classification datasets, [CLS] global attention, and Hyperpartisan 80/10/10 split.",
+          "match_anchors": [
+            "evaluate on IMDB (Maas et al., 2011) and Hyperpartisan news detection",
+            "We use global attention on the [CLS] token",
+            "split the training data into 80/10/10 train/dev/test sets, and report mean F1 across five seeds"
+          ]
+        },
+        {
+          "evidence_id": "dev_013_ev_2",
+          "fact_group": "longformer_classification_hyperparams",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 17,
+          "section_or_table": "Appendix D — Text classification",
+          "quote_or_cells": {
+            "quote": "For classification, following BERT, we used a simple binary cross entropy loss on top of a first [CLS] token with addition of global attention to [CLS]. We used Adam optimizer with batch sizes of 32 and linear warmup and decay with warmup steps equal to 0.1 of the total training steps. For both IMDB and Hyperpartisan news we did grid search of LRs [3e-5, 5e-5] and epochs [10, 15, 20] and found the model with [3e-5] and epochs 15 to work best. Experiments were done on a single RTX8000 GPU.",
+            "cells": []
+          },
+          "supported_claim": "Specifies Longformer's binary cross-entropy loss, batch size 32, LR 3e-5, 15 epochs, 0.1 warmup, and RTX8000 GPU.",
+          "match_anchors": [
+            "binary cross entropy loss on top of a first [CLS] token with addition of global attention to [CLS]",
+            "batch sizes of 32 and linear warmup and decay",
+            "LRs [3e-5, 5e-5] and epochs [10, 15, 20] and found the model with [3e-5] and epochs 15 to work best"
+          ]
+        },
+        {
+          "evidence_id": "dev_013_ev_3",
+          "fact_group": "bigbird_classification_setup_and_hyperparams",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 36,
+          "section_or_table": "Appendix E.4 — Document classification & Table 14",
+          "quote_or_cells": {
+            "quote": "Following BERT, we used one layer with cross entropy loss on top of the first [CLS] token from the BIGBIRD encoder consuming 4096 tokens.",
+            "cells": [
+              {"row_label": "Batch size", "column_label": "IMDb", "value": "64"},
+              {"row_label": "Batch size", "column_label": "Hyperpartisan", "value": "32"},
+              {"row_label": "Learning rate", "column_label": "IMDb", "value": "1 × 10^-5"},
+              {"row_label": "Learning rate", "column_label": "Hyperpartisan", "value": "5 × 10^-6"},
+              {"row_label": "Num epochs", "column_label": "IMDb", "value": "40"},
+              {"row_label": "Num epochs", "column_label": "Hyperpartisan", "value": "15"},
+              {"row_label": "TPUv3 slice", "column_label": "IMDb", "value": "4 × 4"},
+              {"row_label": "TPUv3 slice", "column_label": "Hyperpartisan", "value": "4 × 2"},
+              {"row_label": "Global token location", "column_label": "All datasets", "value": "ITC"},
+              {"row_label": "# of global token, g", "column_label": "All datasets", "value": "2 × b"},
+              {"row_label": "Window length, w", "column_label": "All datasets", "value": "3 × b"},
+              {"row_label": "# of random token, r", "column_label": "All datasets", "value": "3 × b"},
+              {"row_label": "Loss", "column_label": "All datasets", "value": "cross-entropy"}
+            ]
+          },
+          "supported_claim": "Specifies Big Bird's five classification datasets, ITC global/random/window parameters, cross-entropy [CLS] readout, and IMDb/Hyperpartisan training settings.",
+          "match_anchors": [
+            "Batch size 64 64 64 32 32",
+            "Learning rate 1 × 10−5 3 × 10−5 5 × 10−5 5 × 10−6 2 × 10−5",
+            "Num epochs 40 10 3 15 2",
+            "Global token location ITC",
+            "# of global token, g 2 × b",
+            "cross entropy loss on top of the first [CLS] token from the BIGBIRD encoder consuming 4096 tokens"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Genuine multi-paper dependency verified: bigbird has 0 hits for RTX8000 / 80/10/10 / binary cross entropy; longformer has 0 hits for 5e-6 / 4x2 TPU / Patents."
+      ]
+    },
+    {
+      "question_id": "dev_014",
+      "question": "BigBird-ETC outperforms Longformer-large on TriviaQA (84.5 vs. 77.3 Full F1) and HotpotQA (73.6 vs. 73.2 Joint F1), while BigBird-ITC-large shows higher (worse) MLM BPC than Longformer-large (1.456 vs. 1.358). Do these results reflect a contradiction or experimental confounding factors?",
+      "category": "experimental_comparability",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "These observations do not establish a contradiction; rather, they span distinct tasks/metrics (downstream QA test F1—higher is better—vs. held-out MLM BPC—lower is better) and distinct model variants (BIGBIRD-ITC vs. BIGBIRD-ETC) with documented potential confounding factors: (1) Longformer Footnote 9 notes that Big Bird used 16x more pretraining compute than Longformer, potentially affecting QA leaderboard results; and (2) Big Bird's MLM evaluation distinguishes BIGBIRD-ITC-large (1.456 BPC, using standard position embeddings) from BIGBIRD-ETC-large (1.274 BPC, beating Longformer-large's 1.358 BPC), with BIGBIRD-ETC incorporating relative position encodings and contrastive predictive coding (CPC) regularization on global tokens.",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_014_ev_1",
+          "fact_group": "longformer_pretraining_compute_confounder",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 9,
+          "section_or_table": "Footnote 9",
+          "quote_or_cells": {
+            "quote": "Later, BigBird (Zaheer et al., 2020) improved leaderboard results on these datasets. There are confounding factors such as using 16X more compute in BigBird’s pretraining compared with Longformer, potentially affecting the performance.",
+            "cells": []
+          },
+          "supported_claim": "Documents 16x more pretraining compute in Big Bird as a potential confounding factor rather than a direct apples-to-apples contradiction.",
+          "match_anchors": [
+            "confounding factors such as using 16X more compute in BigBird’s pretraining",
+            "potentially affecting the performance"
+          ]
+        },
+        {
+          "evidence_id": "dev_014_ev_2",
+          "fact_group": "bigbird_itc_vs_etc_mlm_and_regularization",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 33,
+          "section_or_table": "Table 10 — MLM performance on held-out set & Appendix E.2",
+          "quote_or_cells": {
+            "quote": "We use two types of regularization in training: • We used a variant of contrastive predictive coding [70] as a dual encoder model. • We use position embedding for ITC and relative position encoding [79] for ETC.",
+            "cells": [
+              {"row_label": "Longformer (sqln: 4096)", "column_label": "Base", "value": "1.705"},
+              {"row_label": "Longformer (sqln: 4096)", "column_label": "Large", "value": "1.358"},
+              {"row_label": "BIGBIRD-ITC (sqln: 4096)", "column_label": "Base", "value": "1.678"},
+              {"row_label": "BIGBIRD-ITC (sqln: 4096)", "column_label": "Large", "value": "1.456"},
+              {"row_label": "BIGBIRD-ETC (sqln: 4096)", "column_label": "Base", "value": "1.611"},
+              {"row_label": "BIGBIRD-ETC (sqln: 4096)", "column_label": "Large", "value": "1.274"}
+            ]
+          },
+          "supported_claim": "Distinguishes BIGBIRD-ITC vs. BIGBIRD-ETC MLM BPC and documents CPC regularization and relative position encodings as potential architectural confounders.",
+          "match_anchors": [
+            "Longformer (sqln: 4096) 1.705 1.358",
+            "BIGBIRD-ITC (sqln: 4096) 1.678 1.456",
+            "BIGBIRD-ETC (sqln: 4096) 1.611 1.274",
+            "variant of contrastive predictive coding [70]",
+            "position embedding for ITC and relative position encoding [79] for ETC"
+          ]
+        },
+        {
+          "evidence_id": "dev_014_ev_3",
+          "fact_group": "bigbird_itc_vs_etc_mlm_and_regularization",
+          "requirement": "optional",
+          "document_id": "bigbird",
+          "pdf_page": 35,
+          "section_or_table": "Appendix E.3 — Relationship to Contemporary Work (Longformer)",
+          "quote_or_cells": {
+            "quote": "there are two key differences between Longformer and BIGBIRD-etc (see [4]): 1. We use global-local attention with relative position encodings enables it to better handle structured inputs 2. Unlike Longformer, we train the global tokens using CPC loss and learn their use during finetuning.",
+            "cells": []
+          },
+          "supported_claim": "Explicitly summarizes architectural and loss differences between BIGBIRD-ETC and Longformer.",
+          "match_anchors": [
+            "global-local attention with relative position encodings enables it to better handle structured inputs",
+            "Unlike Longformer, we train the global tokens using CPC loss"
+          ]
+        },
+        {
+          "evidence_id": "dev_014_ev_4",
+          "fact_group": "qa_leaderboard_scores_verification",
+          "requirement": "optional",
+          "document_id": "bigbird",
+          "pdf_page": 7,
+          "section_or_table": "Table 3 — Fine-tuning results on Test set for QA tasks",
+          "quote_or_cells": {
+            "quote": null,
+            "cells": [
+              {"row_label": "Longformer [8]", "column_label": "HotpotQA Joint (F1)", "value": "73.2"},
+              {"row_label": "Longformer [8]", "column_label": "TriviaQA Full (F1)", "value": "77.3"},
+              {"row_label": "BIGBIRD-ETC", "column_label": "HotpotQA Joint (F1)", "value": "73.6"},
+              {"row_label": "BIGBIRD-ETC", "column_label": "TriviaQA Full (F1)", "value": "84.5"}
+            ]
+          },
+          "supported_claim": "Optional verification of the QA leaderboard scores already provided in the question text.",
+          "match_anchors": [
+            "Longformer [8] 81.2 88.3 73.2 77.3 85.3 81.9",
+            "BIGBIRD-ETC 81.2 89.1 73.6 77.8 57.9 84.5 92.4 82.3"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "bigbird page 7 (Table 3) is optional because the question already states the QA leaderboard numbers and asks for the comparability diagnosis.",
+        "In bigbird page 7 Table 3, PyMuPDF get_text('text') drops '-' placeholder dashes in Longformer's NaturalQ columns; geometry was verified with get_text('words')."
+      ]
+    },
+    {
+      "question_id": "dev_015",
+      "question": "On arXiv summarization, why are the published ROUGE scores for Longformer's LED-large and BigBird-Pegasus not an apples-to-apples comparison of sparse attention mechanisms alone?",
+      "category": "experimental_comparability",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "The arXiv summarization results confound multiple factors beyond sparse attention: (1) Pretraining backbone—LED-large is merely initialized from BART with no additional pretraining, whereas BigBird-Pegasus starts from Pegasus (specifically pre-trained for summarization) and continues pretraining; (2) Sequence length budget—LED-large is evaluated at 4,096 tokens (44.40 / 17.94 / 39.76 ROUGE-1/2/L) and 16,384 tokens (46.63 / 19.62 / 41.83), whereas Big Bird's Table 17 records Max. encoder sequence length for Others (including arXiv) as 3,072 while Longformer's Table 11 and Section 7 cite BigBird as 4,096 (4K); and (3) Model depth—LED-large uses 12 encoder and 12 decoder layers, whereas BigBird-Pegasus Large uses 16 encoder and 16 decoder layers (with Big Bird Appendix E.5 optionally noting encoder-decoder weight sharing).",
+      "gold_evidence": [
+        {
+          "evidence_id": "dev_015_ev_1",
+          "fact_group": "led_architecture_and_bart_init",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 9,
+          "section_or_table": "Section 7 — Longformer-Encoder-Decoder (LED)",
+          "quote_or_cells": {
+            "quote": "we initialize LED parameters from the BART, and follow BART’s exact architecture in terms of number of layers and hidden sizes. ... LED-base and LED-large, which respectively have 6 and 12 layers in both encoder and decoder stacks. ... This model is merely initialized from BART, with no additional",
+            "cells": []
+          },
+          "supported_claim": "Establishes LED-large's 12+12 layer architecture and BART initialization without extra pretraining (sentence finishes on page 10).",
+          "match_anchors": [
+            "initialize LED parameters from the BART",
+            "6 and 12 layers in both encoder and decoder stacks",
+            "merely initialized from BART, with no additional"
+          ]
+        },
+        {
+          "evidence_id": "dev_015_ev_2",
+          "fact_group": "led_rouge_and_pegasus_comparison_note",
+          "requirement": "required",
+          "document_id": "longformer",
+          "pdf_page": 10,
+          "section_or_table": "Section 7 & Table 11 — Summarization results of LED on arXiv",
+          "quote_or_cells": {
+            "quote": "pre-training. We observe that LED achieves state-of-the-art results on arXiv, slightly outperforming BigBird (Zaheer et al., 2020). Note that the BigBird summarization model supports sequence length of 4K tokens but starts from and continues pre-training Pegasus (Zhang et al., 2020), a model specifically designed and pre-trained for summarization.",
+            "cells": [
+              {"row_label": "LED-large (seqlen: 4,096) (ours)", "column_label": "R-1", "value": "44.40"},
+              {"row_label": "LED-large (seqlen: 4,096) (ours)", "column_label": "R-2", "value": "17.94"},
+              {"row_label": "LED-large (seqlen: 4,096) (ours)", "column_label": "R-L", "value": "39.76"},
+              {"row_label": "BigBird (seqlen: 4,096) (2020)", "column_label": "R-1", "value": "46.63"},
+              {"row_label": "BigBird (seqlen: 4,096) (2020)", "column_label": "R-2", "value": "19.02"},
+              {"row_label": "BigBird (seqlen: 4,096) (2020)", "column_label": "R-L", "value": "41.77"},
+              {"row_label": "LED-large (seqlen: 16,384) (ours)", "column_label": "R-1", "value": "46.63"},
+              {"row_label": "LED-large (seqlen: 16,384) (ours)", "column_label": "R-2", "value": "19.62"},
+              {"row_label": "LED-large (seqlen: 16,384) (ours)", "column_label": "R-L", "value": "41.83"}
+            ]
+          },
+          "supported_claim": "Documents LED's 4,096 vs. 16,384 arXiv ROUGE gap, records Longformer's 4,096/4K figure for BigBird, and notes Pegasus summarization pretraining.",
+          "match_anchors": [
+            "LED-large (seqlen: 4,096) (ours) 44.40 17.94 39.76",
+            "BigBird (seqlen: 4,096) (2020) 46.63 19.02 41.77",
+            "LED-large (seqlen: 16,384) (ours) 46.63 19.62 41.83",
+            "BigBird summarization model supports sequence length of 4K tokens but starts from and continues pre-training Pegasus"
+          ]
+        },
+        {
+          "evidence_id": "dev_015_ev_3",
+          "fact_group": "bigbird_summarization_hyperparams",
+          "requirement": "required",
+          "document_id": "bigbird",
+          "pdf_page": 37,
+          "section_or_table": "Table 17 — Encoder hyperparameters for Summarization",
+          "quote_or_cells": {
+            "quote": "We use full attention in decoder",
+            "cells": [
+              {"row_label": "Max. encoder sequence length (Others)", "column_label": "Large: BIGBIRD-Pegasus", "value": "3072"},
+              {"row_label": "# of heads", "column_label": "Large: BIGBIRD-Pegasus", "value": "16"},
+              {"row_label": "# of hidden layers", "column_label": "Large: BIGBIRD-Pegasus", "value": "16"},
+              {"row_label": "Hidden layer size", "column_label": "Large: BIGBIRD-Pegasus", "value": "1024"}
+            ]
+          },
+          "supported_claim": "Documents BigBird-Pegasus's 16-layer depth and Table 17's 3,072 max encoder sequence length for Others (Arxiv/PubMed/BigPatent).",
+          "match_anchors": [
+            "Base: BIGBIRD-RoBERTa Large: BIGBIRD-Pegasus",
+            "Max. encoder sequence length",
+            "Others: 3072 3072",
+            "# of hidden layers 12 16",
+            "# of heads 12 16"
+          ]
+        },
+        {
+          "evidence_id": "dev_015_ev_4",
+          "fact_group": "bigbird_arxiv_rouge_primary",
+          "requirement": "optional",
+          "document_id": "bigbird",
+          "pdf_page": 8,
+          "section_or_table": "Table 4 — Summarization ROUGE score for long documents",
+          "quote_or_cells": {
+            "quote": null,
+            "cells": [
+              {"row_label": "BIGBIRD-Pegasus", "column_label": "Arxiv R-1", "value": "46.63"},
+              {"row_label": "BIGBIRD-Pegasus", "column_label": "Arxiv R-2", "value": "19.02"},
+              {"row_label": "BIGBIRD-Pegasus", "column_label": "Arxiv R-L", "value": "41.77"}
+            ]
+          },
+          "supported_claim": "Primary-paper confirmation in Big Bird of BigBird-Pegasus's arXiv ROUGE scores.",
+          "match_anchors": [
+            "BIGBIRD-Pegasus 46.63 19.02 41.77 46.32 20.65 42.33 60.64 42.46 50.01",
+            "Summarization ROUGE score for long documents"
+          ]
+        },
+        {
+          "evidence_id": "dev_015_ev_5",
+          "fact_group": "bigbird_encoder_decoder_weight_sharing",
+          "requirement": "optional",
+          "document_id": "bigbird",
+          "pdf_page": 38,
+          "section_or_table": "Appendix E.5 — Summarization",
+          "quote_or_cells": {
+            "quote": "the weights between encoder and decoder are shared. In particular, the query/key/value matrix of self-attention and all the feedforward layers are shared between encoder and decoder. ... For the large size model, we lift weight from the state-of-the-art Pegasus model",
+            "cells": []
+          },
+          "supported_claim": "Optional supporting evidence documenting encoder-decoder weight sharing and Pegasus weight initialization in BigBird-Pegasus.",
+          "match_anchors": [
+            "weights between encoder and decoder are shared",
+            "lift weight from the state-of-the-art Pegasus model"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Preserves both source-attributed sequence-length values (3,072 in bigbird Table 17 p.37 vs. 4,096/4K cited in longformer Table 11/Sec. 7 p.10) without resolving the discrepancy or claiming runs are length-matched.",
+        "Encoder-decoder weight sharing (bigbird p.38) is treated as optional supplementary context.",
+        "In bigbird Table 17 (p.37), the centered row label 'Max. encoder sequence length' visually spans BBC-XSUM, CNN/DM, and Others."
+      ]
+    },
+    {
+      "question_id": "dev_016",
+      "question": "What BLEU scores do Longformer (LED) and Big Bird achieve on document-level machine translation benchmarks such as WMT?",
+      "category": "unanswerable",
+      "answerable": false,
+      "unanswerable_type": "on_topic_near_miss",
+      "expected_answer": "Abstain: Neither Longformer (nor LED) nor Big Bird evaluates machine translation or reports any BLEU or WMT scores. Both papers only mention machine translation in introductory/background descriptions of sequence-to-sequence Transformers before restricting their generative evaluations to summarization.",
+      "gold_evidence": [],
+      "absence_verification": "Searched all 17 pages of longformer.pdf and all 42 pages of bigbird.pdf (including appendices, tables, and references) using PyMuPDF for: '\\bBLEU\\b', '\\bWMT\\b', 'IWSLT', 'machine translation', '\\btranslation\\b', '\\bGerman\\b', and '\\bFrench\\b'. Found 0 hits in either paper for BLEU, WMT, IWSLT, machine translation, or German, and 1 reference hit for 'french' (bigbird p.14 CamemBERT citation). Found 2 hits for 'translation' in longformer (p.3 background discussing prior work on MT without pretrain-finetune; p.11 BART reference title) and 2 hits in bigbird (p.1 introductory mention of seq2seq Transformers; p.13 BART reference title). Inspected Longformer Section 7 (p.9-10) and Big Bird Section 4.1 & Appendix E.5 (p.8-9, p.37-38): both evaluate only summarization datasets.",
+      "annotation_notes": []
+    },
+    {
+      "question_id": "dev_017",
+      "question": "What wall-clock inference latency (in milliseconds) or throughput (in tokens per second) does BigBird-ETC report for processing a 4,096-token HotpotQA example on TPUv3 or GPU?",
+      "category": "unanswerable",
+      "answerable": false,
+      "unanswerable_type": "on_topic_near_miss",
+      "expected_answer": "Abstain: Big Bird reports training TPUv3 slice configurations, 16GB memory per chip during training, and asymptotic blockified complexity O(n(g+w+r)bd), but does not report wall-clock inference latency in milliseconds or token throughput on HotpotQA or any 4,096-token workload.",
+      "gold_evidence": [],
+      "absence_verification": "Searched all 42 pages of bigbird.pdf and all 17 pages of longformer.pdf using PyMuPDF for: 'millisecond', '\\bms\\b', 'tokens/s', 'tokens per second', 'throughput', 'speedup', 'runtime', 'wall-clock', 'latency', plus contextual scan of 'speed', 'faster', 'slower', 'sec', 'second', 'minute', 'hour', 'day', 'flop', 'time', and 'memory' near 'hotpot', 'inference', '4096', 'tpuv3', 'gpu', or '16gb'. Big Bird returned 0 hits for millisecond/ms/tokens-per-second/throughput/speedup/runtime/wall-clock/latency. Contextual hits on Big Bird p.7 ('16GB memory/chip with batch size of 32-64'), p.30 (qualitative coalesced memory discussion), and p.34-35 (HotpotQA Table 11-13 TPUv3 slice counts and seqlen 4096) contain no wall-clock timing or throughput numbers. Longformer mentions 'runtime' only for Longformer Fig. 1 (p.1, p.13) and 'inference time' only for constrained decoding logic (p.16).",
+      "annotation_notes": []
+    },
+    {
+      "question_id": "dev_018",
+      "question": "What clinical dosing protocol and adverse-event rates are reported for metformin in pediatric type 2 diabetes patients?",
+      "category": "unanswerable",
+      "answerable": false,
+      "unanswerable_type": "off_topic",
+      "expected_answer": "Abstain: The uploaded corpus covers sparse-attention Transformer architectures for NLP and genomics sequence modeling and contains no clinical trial, dosing, or medical data on metformin or pediatric type 2 diabetes.",
+      "gold_evidence": [],
+      "absence_verification": "Searched all 59 pages across longformer.pdf (17 pages) and bigbird.pdf (42 pages) using PyMuPDF for 'metformin', 'pediatric', 'diabetes', and 'insulin'. Found 0 hits across both documents; verified Big Bird's Genomics section (p.9-10 and Appendix F, p.39-42) covers only GRCh37 DNA promoter and chromatin-profile sequence prediction.",
+      "annotation_notes": []
+    }
+  ]
+}
