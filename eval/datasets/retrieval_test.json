@@ -1,0 +1,956 @@
+{
+  "dataset_version": "1.0.0-test",
+  "split": "test",
+  "corpus_manifest": "eval/corpus_manifest.json",
+  "questions": [
+    {
+      "question_id": "test_001",
+      "question": "How does Nyströmformer choose its landmark vectors during training, how many landmarks does it report are often sufficient, and what skip connection does it add to aid optimization?",
+      "category": "direct_factual",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Nyströmformer selects landmark vectors using Segment-means—separating the n input queries and keys into m segments and averaging each segment in a single O(n) scan—rather than EM-style K-means clustering. It reports that using 64 landmarks is often sufficient for a good approximation, and adds a parallel skip connection over the value matrix V implemented via a 1D depthwise convolution (DConv) to help training.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_001_ev_1",
+          "fact_group": "segment_means_and_64_landmarks",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 5,
+          "section_or_table": "Section — Landmarks selection",
+          "quote_or_cells": {
+            "quote": "We propose to simply use Segment-means similar to the local average pooling previously used in the NLP literature (Shen et al. 2018a). Specifically, for input queries Q = [q1; ... ; qn], we separate the n queries into m segments. ... Segment-means requires a single scan of the sequence to compute the landmarks leading to a complexity of O(n). We find that using 64 landmarks is often sufficient to ensure a good approximation, although this depends on the application.",
+            "cells": []
+          },
+          "supported_claim": "Establishes Segment-means landmark selection (single O(n) scan over m segments) and that 64 landmarks are often sufficient.",
+          "match_anchors": [
+            "Segment-means similar to the local",
+            "requires a single scan of the sequence to compute the landmarks",
+            "using 64 landmarks is often sufficient to ensure a good approximation"
+          ]
+        },
+        {
+          "evidence_id": "test_001_ev_2",
+          "fact_group": "dconv_skip_connection",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 6,
+          "section_or_table": "Section — Our Model: Nyströmformer (Architecture) & Figure 4",
+          "quote_or_cells": {
+            "quote": "A skip connection of value V , implemented using a 1D depthwise convolution, is also added to the model to help the training. ... And DConv denotes depthwise convolution.",
+            "cells": []
+          },
+          "supported_claim": "Establishes the parallel skip connection over value V implemented as a 1D depthwise convolution (DConv) to aid training.",
+          "match_anchors": [
+            "using a 1D depthwise convolution, is also added to the model to help the training",
+            "DConv denotes depthwise convolution"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Pages 5 and 6 are independently required because Segment-means and the 64-landmark finding appear on page 5 while the 1D depthwise convolution skip connection (DConv) is described on page 6."
+      ]
+    },
+    {
+      "question_id": "test_002",
+      "question": "How does Skyformer adapt the Nyström method to approximate an asymmetric non-PSD kernel matrix B, and how is its sub-sampling matrix defined?",
+      "category": "direct_factual",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Skyformer first completes the asymmetric n-by-n matrix B into a 2n-by-2n symmetric positive semidefinite (PSD) matrix B_bar over the stacked inputs [Q; K], applies the Nyström approximation to B_bar using a 2n-by-d uniform sub-sampling matrix S, and extracts the off-diagonal block via (I, 0) B_bar_tilde (0, I)^T. Under Definition 1, a uniform sub-sampling matrix S has i.i.d. columns where each column randomly selects a scaled canonical basis vector sqrt(1/d) e_i with uniform probability 1/n.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_002_ev_1",
+          "fact_group": "uniform_subsampling_definition",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 4,
+          "section_or_table": "Section 3.2 — Nyström method (Definition 1)",
+          "quote_or_cells": {
+            "quote": "Definition 1 (Uniform sub-sampling matrix). For a random matrix S ∈ R^(n×d), if S has i.i.d. columns and the j-th column S^(j) can randomly be sqrt(1/d) e_i with probability 1/n, where e_i is the i-th column of the n-by-n identity matrix I_n, then S is called a uniform sub-sampling.",
+            "cells": []
+          },
+          "supported_claim": "Defines the uniform sub-sampling matrix S with i.i.d. columns selecting basis vectors uniformly with probability 1/n.",
+          "match_anchors": [
+            "Uniform sub-sampling matrix",
+            "if S has i.i.d. columns and the j-th column",
+            "then S is called a uniform sub-sampling"
+          ]
+        },
+        {
+          "evidence_id": "test_002_ev_2",
+          "fact_group": "psd_completion_and_block_extraction",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 5,
+          "section_or_table": "Section 4.2 — Skyformer: a modified Nyström method",
+          "quote_or_cells": {
+            "quote": "To tackle the challenge of approximating a non-PSD matrix B, our first step is to complete the matrix into a PSD matrix B_bar ... Then we approximate B_bar with B_bar_tilde through B_bar_tilde = B_bar S (S^T B_bar S)^† S^T B_bar, where S is a 2n-by-d uniform sub-sampling matrix as defined in Definition 1. The final approximation will be given as B_tilde := (I, 0) B_bar_tilde (0, I)^T.",
+            "cells": []
+          },
+          "supported_claim": "Establishes the 2n-by-2n PSD matrix completion, Nyström approximation with 2n-by-d uniform sub-sampling S, and block extraction.",
+          "match_anchors": [
+            "To tackle the challenge of approximating a non-PSD matrix B, our first step is to complete the matrix into a PSD matrix",
+            "where S is a 2n-by-d uniform sub-sampling matrix as defined in Definition 1"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Match anchors avoid the multi-line equation blocks and Unicode root/dagger glyphs on pages 4 and 5."
+      ]
+    },
+    {
+      "question_id": "test_003",
+      "question": "Under what hardware, step count, seed count, feature budget, batch sizes, and learning rates does Skyformer run its Long Range Arena experiments?",
+      "category": "direct_factual",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Skyformer runs each LRA experiment on one Tesla V100 SXM2 16GB GPU using the PyTorch LRA reimplementation with a 2-layer Transformer (64 embedding dim, 128 hidden dim, 2 heads, mean pooling). Each model is trained for 50k steps across three random seeds with 128 features in all methods except Big Bird. Batch sizes are 16 for Text Classification, 32 for ListOps, 16 for Document Retrieval, 128 for Pathfinder, and 256 for Image Classification; learning rates are 1e-4 for Text Classification, ListOps, and Image Classification, and 2e-4 for Retrieval and Pathfinder.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_003_ev_1",
+          "fact_group": "skyformer_lra_implementation_details",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 9,
+          "section_or_table": "Section 5 — Implementation Details",
+          "quote_or_cells": {
+            "quote": "We conduct each experiment on one Tesla V100 SXM2 16GB. We use the LRA evaluation benchmark reimplemented in PyTorch by Xiong et al. [2021]. ... Batch size is selected conditioned on the memory requirements of the standard self-attention method, which leads to 16 for Text Classification, 32 for ListOps, 16 for Document Retrieval, 128 for Pathfinder, and 256 for Image Classification. Learning rate is set to 1e-4 for Text Classification, ListOps, and Image Classification, and 2e-4 for Retrieval and Pathfinder. Each model on each task is trained for 50k steps ... we control the number of features to be 128 used in all methods (except Big Bird) ... all experiment results are averaged across three runs with different random seeds.",
+            "cells": []
+          },
+          "supported_claim": "Provides all requested hardware, training step count, seed count, feature budget, batch sizes, and learning rates for Skyformer's LRA evaluation.",
+          "match_anchors": [
+            "We conduct each experiment on one Tesla V100 SXM2 16GB",
+            "16 for Text Classification, 32 for ListOps, 16 for Document Retrieval, 128 for Pathfinder, and 256 for Image Classification",
+            "Each model on each task is trained for 50k steps",
+            "control the number of features to be 128 used in all methods (except Big Bird)"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Anchors deliberately avoid the superscript hyphen-minus expression '1e -4' across line tokens."
+      ]
+    },
+    {
+      "question_id": "test_004",
+      "question": "Why does sampling columns and rows directly from the post-softmax attention matrix fail to avoid quadratic compute complexity in the classical Nyström formulation?",
+      "category": "semantic_paraphrase",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Even though standard Nyström reconstruction only requires m sampled columns and m sampled rows of the softmax attention matrix S, every entry of S depends on the row-wise softmax normalizing denominator, which sums exponentials over all n elements in that row of QK^T. Consequently, computing even the sampled sub-matrices still forces calculating every entry of the full n-by-n matrix QK^T.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_004_ev_1",
+          "fact_group": "post_softmax_denominator_bottleneck",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 3,
+          "section_or_table": "Section — Nyström Method for Matrix Approximation (A key challenge of Nyström approximation) & Figure 1",
+          "quote_or_cells": {
+            "quote": "The problem arises due to the denominator within the row-wise softmax function. Specifically, computing an element in S requires a summation of the exponential of all elements in the same row of QK^T. Thus, calculating [A_S; F_S] needs accessing the full QK^T, shown in Fig. 1, and directly applying Nyström approximation as in (4) is not attractive.",
+            "cells": []
+          },
+          "supported_claim": "Explains why the row-wise softmax denominator requires evaluating all entries of QK^T even when only a subset of columns/rows is sampled.",
+          "match_anchors": [
+            "softmax function",
+            "computing an element in S requires a summation of the exponential of all elements in the same row",
+            "Computing the sub-matrix, however, requires all entries in the n × n matrix before the softmax function"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": []
+    },
+    {
+      "question_id": "test_005",
+      "question": "Why does Skyformer caution against applying its PSD-lifted Nyström scheme directly to un-normalized softmax exponential scores, and why is its approximation guarantee weaker on short sequences?",
+      "category": "semantic_paraphrase",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "First, applying the modified Nyström approximation directly to the un-normalized exponential attention matrix A causes more severe gradient explosion than standard Transformers because S^T A_bar S inherits the high condition number of A and the matrix-inverse derivative ((A^-1)' = -A^-1 A' A^-1) amplifies that condition number during backpropagation. Second, on short sequences (small n), the statistical dimension d_stat can approach n rather than remaining small relative to n, forcing a large sub-sample size d and making the Nyström approximation inefficient.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_005_ev_1",
+          "fact_group": "direct_A_gradient_explosion",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 7,
+          "section_or_table": "Section 4.5 — Remark",
+          "quote_or_cells": {
+            "quote": "Although in a single step the modified Nyström method in Section 4.2 can give low approximation error, we do not recommend directly applying it to the original self-attention. With some exploratory experiments on classification tasks, we find the variant suffers a more severe gradient explosion issue than usual transformers. We speculate that it is because the matrix S^T A_bar S (in the middle of Equation (6)) inherits the high condition number of the original attention score matrices A, while the derivative of matrix inverse ((A^-1)' = -A^-1 A' A^-1) further amplifies the condition number during backpropagation.",
+            "cells": []
+          },
+          "supported_claim": "Explains gradient explosion from high condition number in A amplified by inverse differentiation during backpropagation.",
+          "match_anchors": [
+            "suffers a more severe gradient explosion issue than usual transformers",
+            "inherits the high condition number of the original attention score matrices A",
+            "derivative of matrix inverse"
+          ]
+        },
+        {
+          "evidence_id": "test_005_ev_2",
+          "fact_group": "short_sequence_dstat_limitation",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 10,
+          "section_or_table": "Section 5 — Limitations",
+          "quote_or_cells": {
+            "quote": "Limitations. The applications of Skyformer might be limited to long sequence tasks because for small sequence length n the statistical dimension d_stat might be close to n. ... The classical theory for statistical dimension only guarantees that d_stat is small (compared to n) when n is large enough, and it is possible the statistical dimension associated with a short sequence might be even close to the sequence n. Therefore a large n serves as a condition to make the method work.",
+            "cells": []
+          },
+          "supported_claim": "Explains why short sequences weaken Skyformer's efficiency because d_stat can approach n.",
+          "match_anchors": [
+            "applications of Skyformer might be limited to long sequence tasks",
+            "statistical dimension associated with a short sequence might be even close to the sequence n",
+            "A large dstat leads to a large d , and an inefficient application of the Nyström method"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Pages 7 and 10 support two distinct parts of the question (gradient explosion on un-normalized A vs. short-sequence d_stat limitation)."
+      ]
+    },
+    {
+      "question_id": "test_006",
+      "question": "How does replacing softmax with a Gaussian kernel inherently normalize token-pair weights, and what computational drawback arises if Schulz-style iterative inversion is paired with sparse bounded-support kernels?",
+      "category": "semantic_paraphrase",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Writing the Gaussian-kernel attention score matrix C in terms of the un-normalized exponential similarity matrix A yields automatic symmetric normalization D_Q^(-1/2) A D_K^(-1/2) V (instead of softmax's asymmetric D^(-1) A V), which gives kernelized attention a smaller condition number for training stability. However, if sparse kernels with bounded support are used instead of the Gaussian kernel, the Schulz-type iterative inverse causes unintended \"zero fill-in\": although the empirical kernel matrix is sparse, its approximate inverse converges to a dense matrix, increasing computational cost.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_006_ev_1",
+          "fact_group": "gaussian_automatic_symmetric_normalization",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 5,
+          "section_or_table": "Section 4.1 — Kernelized Attention",
+          "quote_or_cells": {
+            "quote": "The form of kernelized attention also leads to an automatic normalization. Based on Equation (1), the new attention model can be rewritten in terms of the un-normalized attention score matrix A as Kernelized-Attention(Q, K, V) = (D_Q^(-1/2) · A · D_K^(-1/2)) V ... which instead normalizes the matrix A in a form of D^-1 A. The intrinsic normalization allows kernelized attention to have a more reasonable condition number than self-attention, which benefits the stability of model training.",
+            "cells": []
+          },
+          "supported_claim": "Explains automatic symmetric D_Q^(-1/2) A D_K^(-1/2) normalization and smaller condition number.",
+          "match_anchors": [
+            "form of kernelized attention also leads to an automatic normalization",
+            "intrinsic normalization allows kernelized attention to have a more reasonable condition number than self-attention"
+          ]
+        },
+        {
+          "evidence_id": "test_006_ev_2",
+          "fact_group": "schulz_zero_fill_in_risk",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 7,
+          "section_or_table": "Section 4.4 — Workaround in implementation",
+          "quote_or_cells": {
+            "quote": "We further comment that numerically an implicit risk of the Schulz-type iterative method we use is the unintended consequence of “zero fill-in\". If we use some sparse kernels (e.g. test functions with bounded support) other than Gaussian kernels, the empirical kernel matrices are sparse while the approximate inverse will converge to a dense matrix, which increases the computational cost.",
+            "cells": []
+          },
+          "supported_claim": "Explains the zero fill-in side effect when pairing Schulz-type iterative inversion with sparse bounded-support kernels.",
+          "match_anchors": [
+            "implicit risk of the Schulz-type iterative method we use is the unintended consequence of",
+            "empirical kernel matrices are sparse while the approximate inverse will converge to a dense matrix"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Second anchor avoids mixed curly/straight quote characters around zero fill-in."
+      ]
+    },
+    {
+      "question_id": "test_007",
+      "question": "In Nyströmformer's standalone self-attention microbenchmark at sequence length 8,192, what per-instance memory footprint and runtime do the 64-landmark and 32-landmark variants record compared with vanilla self-attention and sliding-window Longformer?",
+      "category": "methodology_numerical",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "At input sequence length n = 8,192 for a single instance passing through the self-attention module, Nyströmformer-64 uses 450 MB (22.8× reduction) and 12.3 ms (12.7× speedup), while Nyströmformer-32 uses 383 MB (26.7× reduction) and 11.5 ms (13.4× speedup). By comparison, standard Transformer self-attention requires 10,233 MB and 155.4 ms, and Longformer-257 (sliding window size 257) requires 455 MB (22.5× reduction) and 36.2 ms (4.3× speedup).",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_007_ev_1",
+          "fact_group": "seqlen_8192_memory_time_microbenchmark",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 7,
+          "section_or_table": "Table 1 — Memory consumption and running time results on various input sequence length",
+          "quote_or_cells": {
+            "quote": "Table 1: Memory consumption and running time results on various input sequence length. We report the average memory consumption (MB) and running time (ms) for one input instance with different input length through self-attention module.",
+            "cells": [
+              {"row_label": "Transformer", "column_label": "n=8192 memory (MB)", "value": "10233 (1×)"},
+              {"row_label": "Transformer", "column_label": "n=8192 time (ms)", "value": "155.4 (1×)"},
+              {"row_label": "Longformer-257", "column_label": "n=8192 memory (MB)", "value": "455 (22.5×)"},
+              {"row_label": "Longformer-257", "column_label": "n=8192 time (ms)", "value": "36.2 (4.3×)"},
+              {"row_label": "Nyströmformer-64", "column_label": "n=8192 memory (MB)", "value": "450 (22.8×)"},
+              {"row_label": "Nyströmformer-64", "column_label": "n=8192 time (ms)", "value": "12.3 (12.7×)"},
+              {"row_label": "Nyströmformer-32", "column_label": "n=8192 memory (MB)", "value": "383 (26.7×)"},
+              {"row_label": "Nyströmformer-32", "column_label": "n=8192 time (ms)", "value": "11.5 (13.4×)"}
+            ]
+          },
+          "supported_claim": "Grounds exact single-instance MB memory and ms runtime at n=8192 across Transformer, Longformer-257, Nyströmformer-64, and Nyströmformer-32.",
+          "match_anchors": [
+            "10233 (1×) 155.4 (1×)",
+            "455 (22.5×) 36.2 (4.3×)",
+            "450 (22.8×) 12.3 (12.7×)",
+            "383 (26.7×) 11.5 (13.4×)",
+            "With a length of 8192, our model offers"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "All Table 1 column-to-row alignments at n=8192 (450 MB / 12.3 ms, 383 MB / 11.5 ms, 10233 MB / 155.4 ms, 455 MB / 36.2 ms) verified geometrically via page.get_text('words'). Row anchors target only the n=8192 memory and runtime pairs (avoiding unrelated n=512..4096 columns and the PDF's separated diaeresis in 'Nystr¨omformer'), paired with the caption's explicit n=8192 anchor."
+      ]
+    },
+    {
+      "question_id": "test_008",
+      "question": "In Nyströmformer's fine-tuning evaluation on GLUE and IMDB tasks, on which benchmarks does Nyströmformer outperform or trail BERT-base, and what happens to IMDB accuracy when the sequence length doubles from 512 to 1,024?",
+      "category": "methodology_numerical",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Nyströmformer outperforms BERT-base on SST-2 (91.4 vs. 90.0 accuracy), while trailing slightly on MRPC (88.1 vs. 88.4 F1), QNLI (88.7 vs. 90.3 accuracy), QQP (86.3 vs. 87.3 F1), MNLI matched/mismatched (80.9/82.2 vs. 82.4/82.4 accuracy), and IMDB at n=512 (93.2 vs. 93.3 accuracy). When fine-tuning on longer sequences (n=1,024), IMDB accuracy stays nearly identical at 93.0 compared with 93.2 at n=512.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_008_ev_1",
+          "fact_group": "nlu_glue_imdb_table",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 7,
+          "section_or_table": "Table 2 — Results on natural language understanding tasks",
+          "quote_or_cells": {
+            "quote": "Table 2: Results on natural language understanding tasks. We report F1 score for MRPC and QQP and accuracy for others.",
+            "cells": [
+              {"row_label": "BERT-base", "column_label": "SST-2 (accuracy)", "value": "90.0"},
+              {"row_label": "BERT-base", "column_label": "MRPC (F1)", "value": "88.4"},
+              {"row_label": "BERT-base", "column_label": "QNLI (accuracy)", "value": "90.3"},
+              {"row_label": "BERT-base", "column_label": "QQP (F1)", "value": "87.3"},
+              {"row_label": "BERT-base", "column_label": "MNLI m/mm (accuracy)", "value": "82.4/82.4"},
+              {"row_label": "BERT-base", "column_label": "IMDB (accuracy)", "value": "93.3"},
+              {"row_label": "Nyströmformer", "column_label": "SST-2 (accuracy)", "value": "91.4"},
+              {"row_label": "Nyströmformer", "column_label": "MRPC (F1)", "value": "88.1"},
+              {"row_label": "Nyströmformer", "column_label": "QNLI (accuracy)", "value": "88.7"},
+              {"row_label": "Nyströmformer", "column_label": "QQP (F1)", "value": "86.3"},
+              {"row_label": "Nyströmformer", "column_label": "MNLI m/mm (accuracy)", "value": "80.9/82.2"},
+              {"row_label": "Nyströmformer", "column_label": "IMDB (accuracy)", "value": "93.2"}
+            ]
+          },
+          "supported_claim": "Grounds exact GLUE and IMDB dev/validation scores comparing BERT-base and Nyströmformer.",
+          "match_anchors": [
+            "BERT-base 90.0 88.4 90.3 87.3 82.4/82.4 93.3",
+            "91.4 88.1 88.7 86.3 80.9/82.2 93.2",
+            "F1 score for MRPC and QQP and accuracy for others"
+          ]
+        },
+        {
+          "evidence_id": "test_008_ev_2",
+          "fact_group": "imdb_1024_vs_512",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 8,
+          "section_or_table": "Section — Fine-tuning on Downstream NLP tasks (Results)",
+          "quote_or_cells": {
+            "quote": "Further, we also experiment with fine-tuning our model using longer sequences (n = 1024), yet the results remain almost identical to n = 512, e.g. 93.0 vs. 93.2 accuracy on IMDB reviews.",
+            "cells": []
+          },
+          "supported_claim": "Documents IMDB accuracy comparison between fine-tuning at n=1,024 (93.0) and n=512 (93.2).",
+          "match_anchors": [
+            "93.0 vs. 93.2 accuracy on IMDB reviews",
+            "longer sequences (n = 1024), yet the results remain almost identical to n = 512"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Pages 7 and 8 are independently required because the BERT-base vs. Nyströmformer score table is on page 7 while the n=1024 vs. n=512 IMDB result appears on page 8."
+      ]
+    },
+    {
+      "question_id": "test_009",
+      "question": "In Skyformer's Long Range Arena evaluation, how does Skyformer's overall average classification accuracy compare with standard Self-Attention and BigBird, and how do its per-task training times and peak memory footprints compare against both baselines?",
+      "category": "methodology_numerical",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Skyformer achieves an average LRA classification accuracy of 59.39%, outperforming standard Self-Attention (57.37%) and BigBird (59.05%). On resource usage across the five tasks (TC, LO, RE, PF, IC), Skyformer runs substantially faster and uses less peak memory than both Self-Attention and BigBird on every task: Skyformer takes 1.02, 1.29, 1.86, 2.03, and 3.40 hours (1.59, 1.75, 3.15, 4.13, 8.26 GB) versus Self-Attention at 4.30, 2.24, 8.33, 2.57, and 4.22 hours (10.37, 5.37, 10.77, 5.74, 11.47 GB) and BigBird at 2.00, 1.88, 3.81, 3.39, and 6.53 hours (2.83, 2.71, 4.97, 4.97, 9.95 GB).",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_009_ev_1",
+          "fact_group": "skyformer_lra_accuracy_table",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 8,
+          "section_or_table": "Table 1 — Classification accuracy (%) on LRA benchmark",
+          "quote_or_cells": {
+            "quote": "Table 1: Classification accuracy (%) on LRA benchmark.",
+            "cells": [
+              {"row_label": "Self-Attention", "column_label": "AVG.", "value": "57.37"},
+              {"row_label": "BigBird", "column_label": "AVG.", "value": "59.05"},
+              {"row_label": "Skyformer", "column_label": "AVG.", "value": "59.39"},
+              {"row_label": "Self-Attention", "column_label": "Text / ListOps / Retrieval / Pathfinder / Image", "value": "61.95 / 38.37 / 80.69 / 65.26 / 40.57"},
+              {"row_label": "BigBird", "column_label": "Text / ListOps / Retrieval / Pathfinder / Image", "value": "63.86 / 39.25 / 80.28 / 68.72 / 43.16"},
+              {"row_label": "Skyformer", "column_label": "Text / ListOps / Retrieval / Pathfinder / Image", "value": "64.70 / 38.69 / 82.06 / 70.73 / 40.77"}
+            ]
+          },
+          "supported_claim": "Grounds exact average LRA classification accuracies for Self-Attention, BigBird, and Skyformer.",
+          "match_anchors": [
+            "Self-Attention 61.95 38.37 80.69 65.26 40.57 57.37",
+            "BigBird 63.86 39.25 80.28 68.72 43.16 59.05",
+            "Skyformer 64.70 38.69 82.06 70.73 40.77 59.39"
+          ]
+        },
+        {
+          "evidence_id": "test_009_ev_2",
+          "fact_group": "skyformer_lra_time_memory_table",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 9,
+          "section_or_table": "Table 2 — Running time (hour) and peak memory usage (GB)",
+          "quote_or_cells": {
+            "quote": "Table 2: Running time (hour) and peak memory usage (GB). TC: Text Classification. LO: ListOps. RE: Retrieval. PF: Pathfinder. IC: Image Classification.",
+            "cells": [
+              {"row_label": "Self-Attention", "column_label": "Time (h) [TC, LO, RE, PF, IC]", "value": "4.30, 2.24, 8.33, 2.57, 4.22"},
+              {"row_label": "Self-Attention", "column_label": "Memory (GB) [TC, LO, RE, PF, IC]", "value": "10.37, 5.37, 10.77, 5.74, 11.47"},
+              {"row_label": "BigBird", "column_label": "Time (h) [TC, LO, RE, PF, IC]", "value": "2.00, 1.88, 3.81, 3.39, 6.53"},
+              {"row_label": "BigBird", "column_label": "Memory (GB) [TC, LO, RE, PF, IC]", "value": "2.83, 2.71, 4.97, 4.97, 9.95"},
+              {"row_label": "Skyformer", "column_label": "Time (h) [TC, LO, RE, PF, IC]", "value": "1.02, 1.29, 1.86, 2.03, 3.40"},
+              {"row_label": "Skyformer", "column_label": "Memory (GB) [TC, LO, RE, PF, IC]", "value": "1.59, 1.75, 3.15, 4.13, 8.26"}
+            ]
+          },
+          "supported_claim": "Grounds exact per-task LRA running times (hours) and peak memory usage (GB) for Self-Attention, BigBird, and Skyformer.",
+          "match_anchors": [
+            "Self-Attention 4.30 2.24 8.33 2.57 4.22 10.37 5.37 10.77 5.74 11.47",
+            "BigBird 2.00 1.88 3.81 3.39 6.53 2.83 2.71 4.97 4.97 9.95",
+            "Skyformer 1.02 1.29 1.86 2.03 3.40 1.59 1.75 3.15 4.13 8.26"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Pages 8 and 9 are independently required (accuracy table on p.8, runtime/memory table on p.9); row alignments verified geometrically via get_text('words')."
+      ]
+    },
+    {
+      "question_id": "test_010",
+      "question": "Both Nyströmformer and Skyformer adopt the matrix-product iterative pseudoinverse/inverse from Razavi et al. to avoid GPU SVD or inversion bottlenecks; how do their convergence-guaranteeing initialization or preconditioning schemes and iteration choices differ?",
+      "category": "cross_paper_comparison",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Nyströmformer guarantees the Razavi et al. condition ||I - A_S Z_0||_2 < 1 by initializing Z_0 = A_S^T / (||A_S||_1 ||A_S||_inf) following Pan and Schreiber (1991), and runs about 6 iterations in all experiments using a third-order update (14). In contrast, Skyformer adapts the same Razavi et al. iterative inverse to M = S^T C_bar S, but instead of only scaling Z_0 directly on M, it passes a regularized and symmetrically normalized preconditioner D_M^(-1/2) (M + gamma I) D_M^(-1/2) (with gamma > 0 and D_M = diag((M + gamma I)1)) into the iteration, proving in Lemma 3 that all singular values lie in (0, 1) so ||I - D_M^(-1/2)(M + gamma I)D_M^(-1/2)|| < 1.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_010_ev_1",
+          "fact_group": "nystromformer_razavi_lemma1",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 4,
+          "section_or_table": "Section — Linearized Self-Attention via Nyström Method (Moore-Penrose inverse computation, Lemma 1)",
+          "quote_or_cells": {
+            "quote": "To accelerate the computation, we use an iterative method from (Razavi et al. 2014) to approximate the Moore-Penrose inverse via efficient matrix-matrix multiplications. Lemma 1. For A_S ∈ R^(m×m), the sequence {Z_j} generated by (Razavi et al. 2014) ... converges to the Moore-Penrose inverse A_S^+ in the third-order with initial approximation Z_0 satisfying ||A_S A_S^+ - A_S Z_0|| < 1.",
+            "cells": []
+          },
+          "supported_claim": "Establishes Nyströmformer's Razavi et al. third-order update and convergence condition.",
+          "match_anchors": [
+            "iterative method from (Razavi et al. 2014) to approximate the Moore-Penrose inverse",
+            "converges to the Moore-Penrose inverse"
+          ]
+        },
+        {
+          "evidence_id": "test_010_ev_2",
+          "fact_group": "nystromformer_z0_and_6_iterations",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 5,
+          "section_or_table": "Section — Linearized Self-Attention via Nyström Method (continued)",
+          "quote_or_cells": {
+            "quote": "We select Z_0 by Z_0 = A_S^T / (||A_S||_1 ||A_S||_inf) ... based on (Pan and Schreiber 1991). This choice ensures that ||I - A_S Z_0||_2 < 1. ... For all our experiments, we need to run about 6 iterations in order to achieve a good approximation of the pseudoinverse.",
+            "cells": []
+          },
+          "supported_claim": "Establishes Pan & Schreiber Z_0 initialization and the ~6-iteration schedule in Nyströmformer.",
+          "match_anchors": [
+            "based on (Pan and Schreiber 1991)",
+            "we need to run about 6 iterations in order to achieve a good approximation of the pseudoinverse"
+          ]
+        },
+        {
+          "evidence_id": "test_010_ev_3",
+          "fact_group": "skyformer_preconditioned_razavi_lemma3",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 7,
+          "section_or_table": "Section 4.4 — Workaround in implementation (Lemma 3)",
+          "quote_or_cells": {
+            "quote": "We attempt to circumvent the problem by adapting the strategy in Nyströmformer [Xiong et al., 2021] to our setting. Specifically, we use the matrix-product-based iterative method [Razavi et al.] for finding approximate inverses ... To apply the iterative method and inverse matrix M = S^T C_bar S, we need to satisfy its assumption [Razavi et al., Theorem 2] that ||I - M|| < 1. In practice, we instead pass the matrix D_M^(-1/2) (M + gamma I) D_M^(-1/2) as an input to the iterative method, where gamma > 0 is a small constant and the diagonal matrix D_M is defined as diag((M + gamma I)1). ... Lemma 3. ... all the singular values of D_M^(-1/2)(M + gamma I)D_M^(-1/2) are within (0, 1)",
+            "cells": []
+          },
+          "supported_claim": "Establishes Skyformer's gamma-regularized and D_M-normalized preconditioner and Lemma 3 guarantee.",
+          "match_anchors": [
+            "adapting the strategy in Nyströmformer [Xiong et al., 2021] to our setting",
+            "diagonal matrix DM is defined as diag",
+            "within (0, 1), which implies"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Genuinely cross-paper: Skyformer p.7 mentions adapting Nyströmformer [Xiong et al., 2021], but does not report Nyströmformer's Pan & Schreiber Z_0 initialization or its 6-iteration count; Nyströmformer does not contain Skyformer's gamma-regularized D_M preconditioner."
+      ]
+    },
+    {
+      "question_id": "test_011",
+      "question": "Compare how Nyströmformer and Skyformer construct their low-rank attention factors: how does each obtain the sampled subset, which kernel or attention matrix does it approximate, and how does each address non-PSD asymmetry?",
+      "category": "cross_paper_comparison",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Nyströmformer approximates the row-wise softmax matrix S directly by pooling input queries and keys into m landmarks via deterministic Segment-means (O(n) contiguous-segment averaging) before applying softmax to form an asymmetric m-by-m landmark softmax matrix A_S = softmax(Q_tilde K_tilde^T / sqrt(d_q)), without enforcing PSD completion. Skyformer instead replaces softmax with Gaussian-kernelized attention C = kappa(Q/p^(1/4), K/p^(1/4)), explicitly addresses non-PSD asymmetry by lifting the n-by-n matrix into a 2n-by-2n PSD completion C_bar over [Q; K], samples columns via a random 2n-by-d uniform sub-sampling matrix S (Definition 1), and slices the off-diagonal n-by-n block back out.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_011_ev_1",
+          "fact_group": "nystromformer_pre_softmax_landmarks_and_S",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 4,
+          "section_or_table": "Section — Linearized Self-Attention via Nyström Method",
+          "quote_or_cells": {
+            "quote": "instead of subsampling the matrix after the softmax operation – as one should do in principle – the main modification is to select landmarks Q_tilde from queries Q and K_tilde from keys K before softmax and then form a m x m matrix A_S by applying the softmax operation on the landmarks. ... The Nyström form of the softmax matrix, S = softmax(Q K^T / sqrt(d_q)) is thus approximated as S_hat = softmax(Q K_tilde^T / sqrt(d_q)) (softmax(Q_tilde K_tilde^T / sqrt(d_q)))^+ softmax(Q_tilde K^T / sqrt(d_q)).",
+            "cells": []
+          },
+          "supported_claim": "Documents Nyströmformer's pre-softmax landmark selection over the softmax matrix without PSD lifting.",
+          "match_anchors": [
+            "select landmarks",
+            "before softmax and then form a m × m matrix AS by applying the softmax",
+            "This provides a n × m matrix and m × n matrix respectively"
+          ]
+        },
+        {
+          "evidence_id": "test_011_ev_2",
+          "fact_group": "nystromformer_segment_means_sampling",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 5,
+          "section_or_table": "Section — Landmarks selection",
+          "quote_or_cells": {
+            "quote": "We propose to simply use Segment-means similar to the local average pooling previously used in the NLP literature (Shen et al. 2018a). Specifically, for input queries Q = [q1; ... ; qn], we separate the n queries into m segments. ... Segment-means requires a single scan of the sequence to compute the landmarks leading to a complexity of O(n).",
+            "cells": []
+          },
+          "supported_claim": "Documents Nyströmformer's deterministic contiguous Segment-means landmark pooling.",
+          "match_anchors": [
+            "Segment-means similar to the local",
+            "separate the n queries into m segments"
+          ]
+        },
+        {
+          "evidence_id": "test_011_ev_3",
+          "fact_group": "skyformer_gaussian_kernel_and_2n_psd_lifting",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 5,
+          "section_or_table": "Sections 4.1 & 4.2 — Kernelized Attention and Skyformer: a modified Nyström method",
+          "quote_or_cells": {
+            "quote": "Kernelized Attention replaces the softmax structure in vanilla self-attention with a Gaussian kernel ... To tackle the challenge of approximating a non-PSD matrix B, our first step is to complete the matrix into a PSD matrix B_bar := phi([Q; K], [Q; K]). Then we approximate B_bar with B_bar_tilde through B_bar_tilde = B_bar S (S^T B_bar S)^† S^T B_bar, where S is a 2n-by-d uniform sub-sampling matrix as defined in Definition 1. The final approximation will be given as B_tilde := (I, 0) B_bar_tilde (0, I)^T.",
+            "cells": []
+          },
+          "supported_claim": "Documents Skyformer's Gaussian-kernel attention, 2n-by-2n PSD completion, uniform sub-sampling S, and off-diagonal block extraction.",
+          "match_anchors": [
+            "Kernelized Attention replaces the softmax structure in vanilla self-attention with a Gaussian kernel",
+            "To tackle the challenge of approximating a non-PSD matrix B, our first step is to complete the matrix into a PSD matrix",
+            "where S is a 2n-by-d uniform sub-sampling matrix as defined in Definition 1"
+          ]
+        },
+        {
+          "evidence_id": "test_011_ev_4",
+          "fact_group": "skyformer_non_psd_critique",
+          "requirement": "optional",
+          "document_id": "skyformer",
+          "pdf_page": 3,
+          "section_or_table": "Section 2 — Related work",
+          "quote_or_cells": {
+            "quote": "Nyströmformer applies the Nyström method to a non-PSD matrix, and thus fails to utilize the full potential of the Nyström method. This issue is resolved in our proposed Skyformer by instead lifting the kernelized attention score matrix into a large PSD matrix which contains the target non-PSD matrix as its off-diagonal block.",
+            "cells": []
+          },
+          "supported_claim": "Reinforces Skyformer's contrast against Nyströmformer's non-PSD formulation via off-diagonal block lifting.",
+          "match_anchors": [
+            "applies the Nyström method to a non-PSD matrix",
+            "lifting the kernelized attention score matrix into a large PSD matrix which contains the target non-PSD matrix as its off-diagonal block"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Genuinely cross-paper: Skyformer p.3 notes Nyströmformer uses a non-PSD matrix, but nowhere describes Nyströmformer's Segment-means landmark pooling or pre-softmax Q_tilde/K_tilde softmax factorization."
+      ]
+    },
+    {
+      "question_id": "test_012",
+      "question": "Compare the training corpora, model backbones, evaluation tasks, and GPU setups used in Nyströmformer's language modeling and NLU pipeline versus Skyformer's empirical approximation and LRA evaluation pipeline.",
+      "category": "cross_paper_comparison",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Nyströmformer conducts two-stage transfer learning: it pretrains BERT-small (4 layers) and BERT-base models with MLM and SOP objectives on BookCorpus plus English Wikipedia (80% train / 20% validation) using batch size 256, 0.5M steps from scratch (or ~0.25M warm-started from BERT-base) on 8 V100 GPUs (alongside a self-attention speed/memory microbenchmark on an Nvidia 1080Ti), and fine-tunes on GLUE (SST-2, MRPC, QNLI, QQP, MNLI) and IMDB, plus evaluates LRA. Skyformer instead evaluates matrix approximation error using initialized and pretrained bert-base-cased weights on Wikitext-2 raw text (2^4 to 2^8 features) and runs five LRA tasks from scratch (2-layer Transformers, 50k steps, 128 features, 3 seeds) on one Tesla V100 SXM2 16GB GPU without large-scale MLM/SOP pretraining or GLUE fine-tuning.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_012_ev_1",
+          "fact_group": "nystromformer_pretrain_corpus_and_backbones",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 6,
+          "section_or_table": "Section — Experiments & (Pre-)training of Language Modeling",
+          "quote_or_cells": {
+            "quote": "Our experiments follow a transfer learning setting that consists of two stages. ... fine-tune the pre-trained Nyströmformer across several different NLP tasks in GLUE benchmarks (Wang et al. 2019) and IMDB reviews ... We consider BookCorpus plus English Wikipedia as the training corpus, which is further split into training (80%) and validation (20%) sets. ... we consider two variants of BERT: BERT-small (4 layers) ... BERT-base.",
+            "cells": []
+          },
+          "supported_claim": "Establishes Nyströmformer's two-stage transfer learning, BookCorpus+Wikipedia (80/20), BERT-small/BERT-base backbones, and GLUE/IMDB scope.",
+          "match_anchors": [
+            "training corpus, which is further split into training (80%) and validation (20%)",
+            "across several different NLP tasks in GLUE benchmarks (Wang et al. 2019) and IMDB reviews"
+          ]
+        },
+        {
+          "evidence_id": "test_012_ev_2",
+          "fact_group": "nystromformer_pretrain_hardware_and_steps",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 7,
+          "section_or_table": "Section — Results on accuracy and efficiency & Implementation details",
+          "quote_or_cells": {
+            "quote": "All models are evaluated on the same machine setting with a Nvidia 1080Ti ... Our model is pre-trained with the masked-language-modeling (MLM) and sentence-order-prediction (SOP) objectives ... Training BERT-base with 1M update steps takes more than one week on 8 V100 GPUs. To keep compute costs reasonable, our baseline (BERT-base) and our model are trained with 0.5M steps. We also train our model with ~0.25M steps, initialized from pre-trained BERT-base",
+            "cells": []
+          },
+          "supported_claim": "Establishes Nyströmformer's MLM+SOP objectives, batch size/steps, 8 V100 GPUs for pretraining, and Nvidia 1080Ti for self-attention benchmarking.",
+          "match_anchors": [
+            "same machine setting with a Nvidia 1080Ti",
+            "more than one week on 8 V100 GPUs",
+            "our model are trained with 0.5M steps"
+          ]
+        },
+        {
+          "evidence_id": "test_012_ev_3",
+          "fact_group": "skyformer_wikitext2_spectral_eval",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 7,
+          "section_or_table": "Section 4.5 — Empirical approximation evaluation",
+          "quote_or_cells": {
+            "quote": "We use the initialized and pretrained bert-base-cased models from Huggingface's implementation [Wolf et al., 2019] . The input vector X is embedded from the tokenized raw text in Wikitext-2 dataset [Merity et al., 2017]. ... We set the number of features in the range of 2^4 to 2^8.",
+            "cells": []
+          },
+          "supported_claim": "Establishes Skyformer's Wikitext-2 / bert-base-cased empirical approximation evaluation.",
+          "match_anchors": [
+            "initialized and pretrained bert-base-cased models",
+            "tokenized raw text in Wikitext-2 dataset"
+          ]
+        },
+        {
+          "evidence_id": "test_012_ev_4",
+          "fact_group": "skyformer_lra_single_v100_setup",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 9,
+          "section_or_table": "Section 5 — Implementation Details",
+          "quote_or_cells": {
+            "quote": "We conduct each experiment on one Tesla V100 SXM2 16GB. We use the LRA evaluation benchmark reimplemented in PyTorch by Xiong et al. [2021]. We use a 2-layer transformer model ... Each model on each task is trained for 50k steps ... control the number of features to be 128 ... averaged across three runs with different random seeds.",
+            "cells": []
+          },
+          "supported_claim": "Establishes Skyformer's single Tesla V100 SXM2 16GB LRA training setup.",
+          "match_anchors": [
+            "We conduct each experiment on one Tesla V100 SXM2 16GB",
+            "Each model on each task is trained for 50k steps",
+            "averaged across three runs with different random seeds"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Genuinely cross-paper: Skyformer never reports BookCorpus+Wikipedia MLM/SOP pretraining, 8 V100 GPUs, 1080Ti microbenchmarking, or GLUE fine-tuning; Nyströmformer never runs Wikitext-2 bert-base-cased spectral norm tests or 1 Tesla V100 SXM2 16GB LRA runs."
+      ]
+    },
+    {
+      "question_id": "test_013",
+      "question": "Contrast the theoretical approximation guarantees and approximation-error metrics analyzed in Nyströmformer versus Skyformer.",
+      "category": "cross_paper_comparison",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Nyströmformer provides an idealized convergence result (Lemma 2) showing that Nyström approximate self-attention converges to exact self-attention when landmark vectors coincide with the original query and key points (q_tilde_p = q_i and k_tilde_t = k_j), and cites spectral/low-rank matrix approximation results (Oglic and Gärtner 2017; Wang et al. 2020) qualitatively without deriving a high-probability spectral-norm bound or reporting numerical approximation-error measurements. Skyformer formally defines the (epsilon, delta)-MA spectral-norm guarantee (Definition 2), proves a high-probability spectral-norm bound ||C_tilde - C|| <= epsilon ||C|| in Theorem 2 when sub-sample size d >= C (d_stat / beta) log(n / delta) using leverage scores l_i and statistical dimension d_stat (noting training shifts of Q and K can alter d_stat), and measures spectral-norm loss empirically against vanilla self-attention on Wikitext-2.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_013_ev_1",
+          "fact_group": "nystromformer_lemma2_convergence",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 5,
+          "section_or_table": "Section — Analysis of Nyström Approximation (Lemma 2)",
+          "quote_or_cells": {
+            "quote": "Lemma 2. Given the input data set Q = {qi} and K = {ki}, and the corresponding landmark point set Q_tilde and K_tilde. Using (17), the Nyström approximate self-attention converges to true self-attention if there exist landmarks points q_tilde_p and k_tilde_t such that q_tilde_p = qi and k_tilde_t = kj, ∀i = 1,...,n, j = 1,...,n.",
+            "cells": []
+          },
+          "supported_claim": "Documents Nyströmformer's Lemma 2 landmark-overlap convergence statement.",
+          "match_anchors": [
+            "idealized setting and states that the Galerkin discretization",
+            "approximate self-attention converges to true self-attention if"
+          ]
+        },
+        {
+          "evidence_id": "test_013_ev_2",
+          "fact_group": "nystromformer_qualitative_rank",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 6,
+          "section_or_table": "Section — Analysis of Nyström Approximation (continued)",
+          "quote_or_cells": {
+            "quote": "Lemma 2 suggests that if the landmark points overlap sufficiently with the original data points, the approximation to self-attention will be good. ... (Oglic and Gärtner 2017) points out that the error of Nyström approximation depends on the spectrum of the matrix to be approximated and it decreases with the rank of the matrix. When this result is compared with the observation in (Wang et al. 2020) where the authors suggest that self-attention is low-rank, stronger guarantees based on structural properties of the matrix that we wish to approximate are possible.",
+            "cells": []
+          },
+          "supported_claim": "Documents Nyströmformer's qualitative low-rank/spectral discussion on Lemma 2 without a quantitative probability bound.",
+          "match_anchors": [
+            "if the landmark points overlap sufficiently with the original data points, the approximation to self-attention will be good",
+            "depends on the spectrum of the matrix to be approximated and it decreases with the rank of the matrix"
+          ]
+        },
+        {
+          "evidence_id": "test_013_ev_3",
+          "fact_group": "skyformer_epsilon_delta_ma_def2",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 4,
+          "section_or_table": "Section 3.3 — Approximation evaluation (Definition 2)",
+          "quote_or_cells": {
+            "quote": "Definition 2 (Spectral norm guarantee for matrix approximation (MA)). Given a matrix M ∈ R^(n1×n2), two constants epsilon > 0, delta < 1/2, we say that its approximation matrix M_hat satisfies (epsilon, delta)-MA property for M, if P{||M - M_hat|| > epsilon ||M||} < delta.",
+            "cells": []
+          },
+          "supported_claim": "Documents Skyformer's formal (epsilon, delta)-MA spectral norm criterion.",
+          "match_anchors": [
+            "Spectral norm guarantee for matrix approximation (MA)",
+            "introduce a common criterion used in matrix approximation, spectral norm"
+          ]
+        },
+        {
+          "evidence_id": "test_013_ev_4",
+          "fact_group": "skyformer_theorem2_dstat_leverage",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 6,
+          "section_or_table": "Section 4.3 — Error analysis of Skyformer (Theorem 2)",
+          "quote_or_cells": {
+            "quote": "Theorem 2 (Adapted from Lemma 9 and Theorem 3 [Musco and Musco, 2017]). ... there exists a constant C such that if d >= C (d_stat / beta) log(n / delta) then ... ||C_tilde - C|| <= lambda = epsilon ||C||. ... However, different than the case in the classical kernel methods, the distribution of the query and key matrix Q and K changes during the training procedure, which may invalidate the conclusion about d_stat.",
+            "cells": []
+          },
+          "supported_claim": "Documents Theorem 2's high-probability spectral-norm bound via d_stat and leverage scores plus training-distribution caveat.",
+          "match_anchors": [
+            "high probability bound on the size d of the sub-sampling matrix used in Skyformer",
+            "depends on the statistical dimension dstat",
+            "distribution of the query and key matrix Q and K changes during the training procedure"
+          ]
+        },
+        {
+          "evidence_id": "test_013_ev_5",
+          "fact_group": "skyformer_empirical_spectral_metric",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 7,
+          "section_or_table": "Section 4.5 — Empirical approximation evaluation",
+          "quote_or_cells": {
+            "quote": "Spectral norm, the maximum singular value of a matrix, is a computation-light indicator of matrix approximation performance. In this work, we compare the spectral norm of the difference between the outputs from attention functions and the output from vanilla self-attention with the same input. We use the initialized and pretrained bert-base-cased models from Huggingface's implementation [Wolf et al., 2019] . The input vector X is embedded from the tokenized raw text in Wikitext-2 dataset [Merity et al., 2017].",
+            "cells": []
+          },
+          "supported_claim": "Documents Skyformer's empirical spectral-norm evaluation metric against vanilla self-attention on Wikitext-2.",
+          "match_anchors": [
+            "Spectral norm, the maximum singular value of a matrix, is a computation-light indicator",
+            "compare the spectral norm of the difference between the outputs from attention functions",
+            "tokenized raw text in Wikitext-2 dataset"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Genuinely cross-paper: Nyströmformer p.5-6 and Skyformer p.4, 6, 7 analyze completely distinct theoretical guarantees; anchors avoid inline math symbols like C_bar/lambda."
+      ]
+    },
+    {
+      "question_id": "test_014",
+      "question": "How do Nyströmformer's originally reported Long Range Arena results compare with Skyformer's evaluation of Nyströmformer, and what documented experimental differences might explain the discrepancy?",
+      "category": "experimental_comparability",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Nyströmformer originally reports an LRA average accuracy of 58.95% (ListOps 37.15, Text 65.52, Retrieval 79.56, Image 41.58, Pathfinder 70.94), whereas Skyformer's evaluation of Nyströmformer reports a nearly identical average of 58.93% with modest bidirectional task shifts (ListOps 38.51, Text 64.83, Retrieval 80.52, Image 41.30, Pathfinder 69.48). Rather than proving a contradiction, Skyformer documents several experimental differences that could contribute to this discrepancy: due to hardware constraints (running each experiment on one Tesla V100 SXM2 16GB GPU with 50k training steps, 128 features, and three random seeds), it does not follow all settings from Xiong et al. (2021), noting that compromises such as approximation dimension and gradient accumulation steps—along with training instability—might bring performance differences relative to the original report.",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_014_ev_1",
+          "fact_group": "nystromformer_original_lra_scores",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 8,
+          "section_or_table": "Table 3 — Results on Long Range Arena (LRA) benchmark using our PyTorch implementation",
+          "quote_or_cells": {
+            "quote": "Table 3: Results on Long Range Arena (LRA) benchmark using our PyTorch implementation.",
+            "cells": [
+              {"row_label": "Nyströmformer (ours)", "column_label": "ListOps (2K)", "value": "37.15"},
+              {"row_label": "Nyströmformer (ours)", "column_label": "Text (4K)", "value": "65.52"},
+              {"row_label": "Nyströmformer (ours)", "column_label": "Retrieval (4K)", "value": "79.56"},
+              {"row_label": "Nyströmformer (ours)", "column_label": "Image (1K)", "value": "41.58"},
+              {"row_label": "Nyströmformer (ours)", "column_label": "Pathfinder (1K)", "value": "70.94"},
+              {"row_label": "Nyströmformer (ours)", "column_label": "Avg", "value": "58.95"}
+            ]
+          },
+          "supported_claim": "Grounds Nyströmformer's originally reported LRA task and average accuracies.",
+          "match_anchors": [
+            "37.15 65.52 79.56 41.58 70.94 58.95",
+            "Results on Long Range Arena (LRA) benchmark using our PyTorch implementation"
+          ]
+        },
+        {
+          "evidence_id": "test_014_ev_2",
+          "fact_group": "skyformer_reproduced_nystromformer_lra_scores",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 8,
+          "section_or_table": "Table 1 — Classification accuracy (%) on LRA benchmark",
+          "quote_or_cells": {
+            "quote": "Table 1: Classification accuracy (%) on LRA benchmark.",
+            "cells": [
+              {"row_label": "Nystromformer", "column_label": "Text", "value": "64.83"},
+              {"row_label": "Nystromformer", "column_label": "ListOps", "value": "38.51"},
+              {"row_label": "Nystromformer", "column_label": "Retrieval", "value": "80.52"},
+              {"row_label": "Nystromformer", "column_label": "Pathfinder", "value": "69.48"},
+              {"row_label": "Nystromformer", "column_label": "Image", "value": "41.30"},
+              {"row_label": "Nystromformer", "column_label": "AVG.", "value": "58.93"}
+            ]
+          },
+          "supported_claim": "Grounds Skyformer's reproduced LRA task and average accuracies for Nyströmformer.",
+          "match_anchors": [
+            "Nystromformer 64.83 38.51 80.52 69.48 41.30 58.93"
+          ]
+        },
+        {
+          "evidence_id": "test_014_ev_3",
+          "fact_group": "skyformer_protocol_compromise_explanation",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 9,
+          "section_or_table": "Section 5 — Implementation Details",
+          "quote_or_cells": {
+            "quote": "We conduct each experiment on one Tesla V100 SXM2 16GB. ... Each model on each task is trained for 50k steps ... we control the number of features to be 128 used in all methods (except Big Bird) ... all experiment results are averaged across three runs with different random seeds. We do not follow all settings in [Xiong et al., 2021] due to the hardware limitation. The compromises, such as approximation dimension and gradient accumulations steps, might bring performance differences comparing to results reported in [Xiong et al., 2021]. The training instability problem also helps explain the performance gap.",
+            "cells": []
+          },
+          "supported_claim": "Explicitly attributes the LRA gap between Xiong et al. (2021) and Skyformer's evaluation to hardware-driven protocol compromises and training instability.",
+          "match_anchors": [
+            "We do not follow all settings in [Xiong et al., 2021] due to the hardware limitation",
+            "approximation dimension and gradient accumulations steps",
+            "training instability problem also helps explain the performance gap"
+          ]
+        },
+        {
+          "evidence_id": "test_014_ev_4",
+          "fact_group": "nystromformer_default_64_landmarks_context",
+          "requirement": "optional",
+          "document_id": "nystromformer",
+          "pdf_page": 5,
+          "section_or_table": "Section — Landmarks selection",
+          "quote_or_cells": {
+            "quote": "We find that using 64 landmarks is often sufficient to ensure a good approximation, although this depends on the application.",
+            "cells": []
+          },
+          "supported_claim": "Provides additional context on Nyströmformer's typical 64-landmark default compared with Skyformer's fixed 128 features.",
+          "match_anchors": [
+            "using 64 landmarks is often sufficient to ensure a good approximation"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Skyformer explicitly explains why its reproduced Nyströmformer LRA numbers differ slightly from Xiong et al. (2021); requires comparing both papers' tables and Skyformer p.9 implementation note."
+      ]
+    },
+    {
+      "question_id": "test_015",
+      "question": "Nyströmformer reports 12.3 ms runtime and 450 MB memory at length 8,192 for its 64-landmark variant, whereas Skyformer reports 0.71–2.70 hours and 1.21–6.71 GB for Nyströmformer across LRA tasks. Why are these two efficiency evaluations measuring fundamentally non-comparable workloads?",
+      "category": "experimental_comparability",
+      "answerable": true,
+      "unanswerable_type": null,
+      "expected_answer": "Raw time and memory figures from the two benchmarks cannot be directly compared because they measure completely different workloads, models, feature counts, and GPUs: (1) Nyströmformer evaluates an isolated self-attention module forward/inference pass on one random input instance per sequence length (512 to 8,192) on an Nvidia 1080Ti GPU using 64 or 32 landmarks (reported in ms and MB); (2) Skyformer measures full end-to-end training of a 2-layer Transformer over 50k optimization steps per LRA task on one Tesla V100 SXM2 16GB GPU with task-specific batch sizes (16, 32, 16, 128, 256) and 128 approximation features (reported in total training hours and peak GB memory).",
+      "gold_evidence": [
+        {
+          "evidence_id": "test_015_ev_1",
+          "fact_group": "nystromformer_module_microbenchmark_scope",
+          "requirement": "required",
+          "document_id": "nystromformer",
+          "pdf_page": 7,
+          "section_or_table": "Table 1 & Section — Results on accuracy and efficiency",
+          "quote_or_cells": {
+            "quote": "Table 1: ... We report the average memory consumption (MB) and running time (ms) for one input instance with different input length through self-attention module. ... To evaluate the inference time and memory efficiency, we generate random inputs for self-attention module with sequence length n in [512, 1024, 2048, 4096, 8192]. All models are evaluated on the same machine setting with a Nvidia 1080Ti",
+            "cells": [
+              {"row_label": "Nyströmformer-64", "column_label": "n=8192 memory (MB)", "value": "450 (22.8×)"},
+              {"row_label": "Nyströmformer-64", "column_label": "n=8192 time (ms)", "value": "12.3 (12.7×)"}
+            ]
+          },
+          "supported_claim": "Establishes that Nyströmformer's efficiency table measures single-instance inference through the isolated self-attention module on an Nvidia 1080Ti in MB and ms.",
+          "match_anchors": [
+            "one input instance with different input length through self-attention module",
+            "inputs for self-attention module with sequence length",
+            "same machine setting with a Nvidia 1080Ti",
+            "229 (11.5×) 5.9 (5.6×) 450 (22.8×) 12.3 (12.7×)"
+          ]
+        },
+        {
+          "evidence_id": "test_015_ev_2",
+          "fact_group": "skyformer_end_to_end_lra_training_scope",
+          "requirement": "required",
+          "document_id": "skyformer",
+          "pdf_page": 9,
+          "section_or_table": "Table 2 & Section 5 — Implementation Details",
+          "quote_or_cells": {
+            "quote": "Table 2: Running time (hour) and peak memory usage (GB). ... We conduct each experiment on one Tesla V100 SXM2 16GB. ... We use a 2-layer transformer model ... Batch size is ... 16 for Text Classification, 32 for ListOps, 16 for Document Retrieval, 128 for Pathfinder, and 256 for Image Classification. ... trained for 50k steps ... control the number of features to be 128 used in all methods (except Big Bird)",
+            "cells": [
+              {"row_label": "Nystromformer", "column_label": "Time (h) [TC, LO, RE, PF, IC]", "value": "0.71, 0.71, 1.29, 1.49, 2.70"},
+              {"row_label": "Nystromformer", "column_label": "Memory (GB) [TC, LO, RE, PF, IC]", "value": "1.21, 1.37, 2.39, 3.35, 6.71"}
+            ]
+          },
+          "supported_claim": "Establishes that Skyformer's efficiency table measures full 2-layer Transformer 50k-step LRA training with batched inputs and 128 features on a Tesla V100 SXM2 16GB in hours and peak GB.",
+          "match_anchors": [
+            "Running time (hour) and peak memory usage (GB)",
+            "Nystromformer 0.71 0.71 1.29 1.49 2.70 1.21 1.37 2.39 3.35 6.71",
+            "We conduct each experiment on one Tesla V100 SXM2 16GB",
+            "control the number of features to be 128 used in all methods (except Big Bird)"
+          ]
+        }
+      ],
+      "absence_verification": null,
+      "annotation_notes": [
+        "Genuinely cross-paper: each paper defines the scope, hardware, units, and feature budget of its respective efficiency benchmark."
+      ]
+    },
+    {
+      "question_id": "test_016",
+      "question": "What F1 or Exact Match scores do Nyströmformer and Skyformer report on multi-hop or span-extractive question answering benchmarks such as HotpotQA, TriviaQA, or SQuAD 2.0?",
+      "category": "unanswerable",
+      "answerable": false,
+      "unanswerable_type": "on_topic_near_miss",
+      "expected_answer": "I cannot answer this question based on the provided documents because neither the Nyströmformer paper nor the Skyformer paper evaluates or reports F1 or Exact Match scores on HotpotQA, TriviaQA, SQuAD 2.0, or any other span-extractive/multi-hop question answering benchmark.",
+      "gold_evidence": [],
+      "absence_verification": "Searched all 24 physical pages across nystromformer.pdf (pp. 1–10) and skyformer.pdf (pp. 1–14) for terms: hotpotqa, triviaqa, squad, narrativeqa, qasper, multi-hop, f1, exact match, question answering, and perplexity. Only four contextual matches appeared: nystromformer p.1 mentions 'question answering (Rajpurkar et al. 2016)' in background motivation and p.10 lists Rajpurkar et al. (2016) (SQuAD 1.1) in the bibliography; nystromformer p.7 reports F1 scores exclusively for MRPC and QQP paraphrase/similarity tasks (plus accuracy for SST-2, QNLI, MNLI, IMDB); skyformer p.4 mentions perplexity only generically when discussing how NLP efficiency methods are commonly evaluated. Neither paper evaluates any QA dataset beyond QNLI (a binary entailment classification task derived from SQuAD questions in GLUE).",
+      "annotation_notes": []
+    },
+    {
+      "question_id": "test_017",
+      "question": "What BLEU scores or autoregressive decoding latencies do Nyströmformer and Skyformer achieve on WMT machine translation or abstractive summarization benchmarks such as CNN/DailyMail or XSum?",
+      "category": "unanswerable",
+      "answerable": false,
+      "unanswerable_type": "on_topic_near_miss",
+      "expected_answer": "I cannot answer this question based on the provided documents because neither Nyströmformer nor Skyformer includes machine translation or abstractive summarization experiments, nor do they report BLEU, ROUGE, or autoregressive decoding latency metrics.",
+      "gold_evidence": [],
+      "absence_verification": "Searched all 24 physical pages across nystromformer.pdf (pp. 1–10) and skyformer.pdf (pp. 1–14) for terms: wmt, bleu, rouge, machine translation, translation, cnn/dailymail, xsum, pubmed, summarization, decoding latency, and beam search. Only incidental background and bibliography matches occurred: nystromformer p.1 mentions 'machine translation (Vaswani et al. 2017)' in the Introduction motivation, and nystromformer p.9 / skyformer p.12 include the word 'translation' inside bibliographic titles (e.g., BART). All evaluated benchmarks in Nyströmformer (BookCorpus/Wikipedia MLM+SOP, GLUE, IMDB, LRA) and Skyformer (Wikitext-2 spectral norm, LRA) are encoder/classification or representation-approximation tasks with zero translation or summarization evaluation.",
+      "annotation_notes": []
+    },
+    {
+      "question_id": "test_018",
+      "question": "What lithium-ion battery capacity degradation rates and thermal runaway onset temperatures are reported under fast-charging cycling protocols?",
+      "category": "unanswerable",
+      "answerable": false,
+      "unanswerable_type": "off_topic",
+      "expected_answer": "I cannot answer this question based on the provided documents because the uploaded papers investigate efficient Nyström-based Transformer self-attention mechanisms and do not contain any information on lithium-ion battery degradation or thermal runaway.",
+      "gold_evidence": [],
+      "absence_verification": "Searched all 24 physical pages across nystromformer.pdf (pp. 1–10) and skyformer.pdf (pp. 1–14) for terms: lithium, battery, thermal runaway, fast-charging, cathode, anode, and electrolyte. Zero matches were found across either PDF.",
+      "annotation_notes": []
+    }
+  ]
+}
