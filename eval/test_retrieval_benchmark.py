@@ -1,0 +1,387 @@
+"""
+Deterministic synthetic unit tests for eval/retrieval_benchmark.py.
+
+Uses purely in-memory `ParsedChunk` objects and temporary synthetic PDFs;
+does not access real dev/test corpus PDFs, held-out questions, or external APIs.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import pymupdf
+
+EVAL_DIR = Path(__file__).resolve().parent
+ROOT_DIR = EVAL_DIR.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from agents.research_query_skill import HybridChunkRetriever
+from eval.retrieval_benchmark import (
+    ChunkMeta,
+    CorpusVerificationError,
+    _aggregate_answerable_block,
+    _aggregate_gate_and_contamination,
+    anchor_matches_text,
+    check_topk_prefix_consistency,
+    compute_parser_evidence_ceiling,
+    evaluate_hits_for_question,
+    normalize_for_eval,
+    resolve_hit_meta,
+    save_report_json,
+    verify_and_load_corpus_manifest,
+)
+from utils.pdf_parser import ParsedChunk
+
+
+def _make_ev(
+    ev_id: str,
+    fact_group: str,
+    doc_id: str,
+    page: int,
+    anchors,
+    requirement: str = "required",
+):
+    return {
+        "evidence_id": ev_id,
+        "fact_group": fact_group,
+        "requirement": requirement,
+        "document_id": doc_id,
+        "pdf_page": page,
+        "section_or_table": "Section 1",
+        "quote_or_cells": {"quote": " | ".join(anchors), "cells": []},
+        "supported_claim": "Synthetic claim",
+        "match_anchors": list(anchors),
+    }
+
+
+def _make_q(qid: str, category: str, gold_evidence, answerable: bool = True, unans_type=None):
+    return {
+        "question_id": qid,
+        "question": f"Synthetic question {qid}",
+        "category": category,
+        "answerable": answerable,
+        "unanswerable_type": unans_type,
+        "expected_answer": "Synthetic answer",
+        "gold_evidence": list(gold_evidence),
+        "absence_verification": None if answerable else "Verified absent.",
+        "annotation_notes": [],
+    }
+
+
+def _make_meta(doc_id: str, idx: int, chunk: ParsedChunk) -> ChunkMeta:
+    return ChunkMeta(
+        document_id=doc_id,
+        global_idx=idx,
+        global_chunk_key=f"{doc_id}::{chunk.chunk_id}#{idx}",
+        pdf_page=chunk.page_number,
+        section=chunk.section,
+        is_table=chunk.is_table,
+        norm_text=normalize_for_eval(chunk.text),
+    )
+
+
+class TestNormalizationAndNumericBoundaries(unittest.TestCase):
+    def test_unicode_ligatures_separated_diaeresis_and_markdown_pipes(self):
+        raw = (
+            "Efﬁcient ﬂow of Nystr¨omformer achieves 1 × 10−5 under “clean”\n"
+            "compu-\ntation.\n"
+            "| Model | Score | Delta |\n"
+            "| --- | --- | --- |\n"
+            "| Nystr¨omformer | 91.4% | ±0.2 |\n"
+        )
+        norm = normalize_for_eval(raw)
+        self.assertIn("Efficient flow of Nystromformer achieves 1 × 10-5 under \"clean\" computation.", norm)
+        self.assertIn("Model Score Delta", norm)
+        self.assertIn("Nystromformer 91.4% ±0.2", norm)
+        self.assertNotIn("---", norm)
+        self.assertNotIn("|", norm)
+
+    def test_nfd_ascii_latin_folding_preserves_greek_and_non_latin_marks(self):
+        # Latin accented letters fold cleanly to ASCII; Greek precomposed / combining
+        # marks and Arabic/Cyrillic marks remain intact.
+        sample = "Nyströmformer résumé naïve α\u0302 ά Ελλάδα αβγ Σ Δ Ω"
+        norm = normalize_for_eval(sample)
+        self.assertIn("Nystromformer resume naive", norm)
+        self.assertIn("α\u0302", normalize_for_eval("α\u0302"))
+        self.assertIn("ά Ελλάδα αβγ Σ Δ Ω", norm)
+
+    def test_numeric_boundary_prevents_partial_number_false_matches(self):
+        a = normalize_for_eval("1.21")
+        # Must NOT match substrings inside larger integers, longer decimals, or version strings
+        for bad in ("value 1.215", "value 11.21", "value 1.210", "section 1.21.5", "0.1.21"):
+            self.assertFalse(
+                anchor_matches_text(a, normalize_for_eval(bad)),
+                msg=f"Anchor '1.21' unexpectedly matched '{bad}'",
+            )
+        # Must preserve valid sentence/punctuation/unit boundaries
+        for good in (
+            "1.21",
+            "score is 1.21.",
+            "score is 1.21, next",
+            "(1.21)",
+            "gain 1.21%",
+            "speedup 1.21×",
+            "1.21 ms",
+            "-1.21",
+            "=1.21",
+        ):
+            self.assertTrue(
+                anchor_matches_text(a, normalize_for_eval(good)),
+                msg=f"Anchor '1.21' failed valid boundary in '{good}'",
+            )
+
+
+class TestEvaluatorMetricsAndRules(unittest.TestCase):
+    def test_known_recall_and_mrr(self):
+        c1 = ParsedChunk(chunk_id="p1_c1", paper_title="Doc A", section="Intro", page_number=1, text="distractor one")
+        c2 = ParsedChunk(chunk_id="p2_c2", paper_title="Doc A", section="Methods", page_number=2, text="alpha anchor and beta anchor")
+        c3 = ParsedChunk(chunk_id="p4_c3", paper_title="Doc A", section="Results", page_number=4, text="gamma anchor")
+        metas = {id(c): _make_meta("doc_a", i, c) for i, c in enumerate((c1, c2, c3))}
+
+        q = _make_q(
+            "q1",
+            "direct_factual",
+            [
+                _make_ev("ev1", "fg1", "doc_a", 2, ["alpha anchor", "beta anchor"]),
+                _make_ev("ev2", "fg2", "doc_a", 4, ["gamma anchor"]),
+            ],
+        )
+        res = evaluate_hits_for_question(q, {6: [(c1, 0.9), (c2, 0.8), (c3, 0.7)], 10: [(c1, 0.9), (c2, 0.8), (c3, 0.7)]}, metas)
+        k6 = res["by_k"][6]
+        self.assertEqual(k6["req_page_hits"], 2)
+        self.assertEqual(k6["req_page_total"], 2)
+        self.assertAlmostEqual(k6["page_recall"], 1.0)
+        self.assertAlmostEqual(k6["strict_ev_recall"], 1.0)
+        self.assertAlmostEqual(k6["page_mrr"], 0.5)       # rank 2
+        self.assertAlmostEqual(k6["strict_ev_mrr"], 0.5)  # rank 2
+        self.assertAlmostEqual(k6["req_fg_coverage"], 1.0)
+        self.assertTrue(k6["complete_evidence_covered"])
+
+    def test_duplicate_chunk_ids_across_documents(self):
+        c_a = ParsedChunk(chunk_id="p1_c1", paper_title="SameTitle", section="Intro", page_number=1, text="unique doc A phrase")
+        c_b = ParsedChunk(chunk_id="p1_c1", paper_title="SameTitle", section="Intro", page_number=1, text="unique doc B phrase")
+        metas = {id(c_a): _make_meta("doc_a", 0, c_a), id(c_b): _make_meta("doc_b", 1, c_b)}
+
+        self.assertEqual(resolve_hit_meta(c_a, metas).document_id, "doc_a")
+        self.assertEqual(resolve_hit_meta(c_b, metas).document_id, "doc_b")
+
+        q = _make_q("q_dup_id", "direct_factual", [_make_ev("ev1", "fg1", "doc_b", 1, ["unique doc B phrase"])])
+        # Only c_a (same chunk_id="p1_c1" and page=1, but doc_a!) is retrieved -> must NOT match doc_b
+        res = evaluate_hits_for_question(q, {6: [(c_a, 0.9)], 10: [(c_a, 0.9)]}, metas)
+        self.assertAlmostEqual(res["by_k"][6]["page_recall"], 0.0)
+        self.assertAlmostEqual(res["by_k"][6]["strict_ev_recall"], 0.0)
+
+    def test_correct_page_wrong_evidence_and_partial_vs_union_anchors(self):
+        c_wrong_sec = ParsedChunk(chunk_id="p3_c1", paper_title="A", section="Intro", page_number=3, text="unrelated prose on page three")
+        c_part1 = ParsedChunk(chunk_id="p3_c2", paper_title="A", section="Results", page_number=3, text="contains first anchor phrase")
+        c_part2 = ParsedChunk(chunk_id="p3_c3", paper_title="A", section="Results", page_number=3, text="contains second anchor phrase", is_table=True)
+        metas = {
+            id(c_wrong_sec): _make_meta("doc_a", 0, c_wrong_sec),
+            id(c_part1): _make_meta("doc_a", 1, c_part1),
+            id(c_part2): _make_meta("doc_a", 2, c_part2),
+        }
+        q = _make_q("q_part", "methodology_numerical", [_make_ev("ev1", "fg1", "doc_a", 3, ["first anchor", "second anchor"])])
+
+        # Case 1: right page, wrong passage -> page_recall=1, strict=0, any=0
+        r_wrong = evaluate_hits_for_question(q, {6: [(c_wrong_sec, 0.9)]}, metas, k_values=(6,))
+        self.assertAlmostEqual(r_wrong["by_k"][6]["page_recall"], 1.0)
+        self.assertAlmostEqual(r_wrong["by_k"][6]["page_mrr"], 1.0)
+        self.assertAlmostEqual(r_wrong["by_k"][6]["strict_ev_recall"], 0.0)
+        self.assertAlmostEqual(r_wrong["by_k"][6]["strict_ev_mrr"], 0.0)
+
+        # Case 2: partial anchor match -> any=1, strict=0, anchor_ratio=0.5
+        r_partial = evaluate_hits_for_question(q, {6: [(c_part1, 0.8)]}, metas, k_values=(6,))
+        self.assertAlmostEqual(r_partial["by_k"][6]["any_ev_recall"], 1.0)
+        self.assertAlmostEqual(r_partial["by_k"][6]["strict_ev_recall"], 0.0)
+        self.assertAlmostEqual(r_partial["by_k"][6]["anchor_ratio_mean"], 0.5)
+
+        # Case 3: split across two chunks on same page -> strict=1.0, duplicate_page_hits=1, strict_ev_mrr=1/2 (completes at rank 2)
+        r_union = evaluate_hits_for_question(q, {6: [(c_part1, 0.9), (c_part2, 0.7)]}, metas, k_values=(6,))
+        self.assertAlmostEqual(r_union["by_k"][6]["strict_ev_recall"], 1.0)
+        self.assertAlmostEqual(r_union["by_k"][6]["any_ev_mrr"], 1.0)
+        self.assertAlmostEqual(r_union["by_k"][6]["strict_ev_mrr"], 0.5)
+        self.assertEqual(r_union["by_k"][6]["duplicate_page_hits"], 1)
+
+    def test_optional_cannot_substitute_and_alternative_vs_independent_fact_groups(self):
+        c_req1 = ParsedChunk(chunk_id="p10_c1", paper_title="A", section="Methods", page_number=10, text="fact one alt A")
+        c_opt1 = ParsedChunk(chunk_id="p41_c2", paper_title="A", section="Appendix", page_number=41, text="optional reinforcement")
+        c_alt2 = ParsedChunk(chunk_id="p15_c3", paper_title="A", section="Methods", page_number=15, text="fact one alt B")
+        c_indep = ParsedChunk(chunk_id="p20_c4", paper_title="A", section="Results", page_number=20, text="independent fact two")
+        metas = {id(c): _make_meta("doc_a", i, c) for i, c in enumerate((c_req1, c_opt1, c_alt2, c_indep))}
+
+        q = _make_q(
+            "q_fg",
+            "cross_paper_comparison",
+            [
+                _make_ev("ev_r1a", "fg_shared", "doc_a", 10, ["fact one alt A"], requirement="required"),
+                _make_ev("ev_r1b", "fg_shared", "doc_a", 15, ["fact one alt B"], requirement="required"),
+                _make_ev("ev_opt", "fg_shared", "doc_a", 41, ["optional reinforcement"], requirement="optional"),
+                _make_ev("ev_indep", "fg_indep", "doc_a", 20, ["independent fact two"], requirement="required"),
+            ],
+        )
+
+        # Only optional evidence hit -> must NOT satisfy fg_shared
+        r_opt_only = evaluate_hits_for_question(q, {6: [(c_opt1, 0.9), (c_indep, 0.8)]}, metas, k_values=(6,))
+        self.assertAlmostEqual(r_opt_only["by_k"][6]["req_fg_coverage"], 0.5)
+        self.assertFalse(r_opt_only["by_k"][6]["complete_evidence_covered"])
+
+        # Alternative ev_r1b (required in same fg_shared) + independent ev_indep -> full fact_group coverage!
+        r_alt_ok = evaluate_hits_for_question(q, {6: [(c_alt2, 0.9), (c_indep, 0.8)]}, metas, k_values=(6,))
+        self.assertAlmostEqual(r_alt_ok["by_k"][6]["req_fg_coverage"], 1.0)
+        self.assertTrue(r_alt_ok["by_k"][6]["complete_evidence_covered"])
+
+    def test_unanswerables_excluded_and_empty_hits_and_multi_paper(self):
+        ca = ParsedChunk(chunk_id="p2_c1", paper_title="A", section="Methods", page_number=2, text="doc A detail")
+        cb = ParsedChunk(chunk_id="p5_c1", paper_title="B", section="Methods", page_number=5, text="doc B detail")
+        cref = ParsedChunk(chunk_id="p9_c2", paper_title="A", section="References", page_number=9, text="[1] Vaswani et al. arXiv:1706.03762. 2017.")
+        metas = {id(ca): _make_meta("doc_a", 0, ca), id(cb): _make_meta("doc_b", 1, cb), id(cref): _make_meta("doc_a", 2, cref)}
+
+        q_multi = _make_q(
+            "q_multi",
+            "cross_paper_comparison",
+            [
+                _make_ev("ev_a", "fg_a", "doc_a", 2, ["doc A detail"]),
+                _make_ev("ev_b", "fg_b", "doc_b", 5, ["doc B detail"]),
+            ],
+        )
+        q_miss = _make_q("q_single_empty", "direct_factual", [_make_ev("ev_c", "fg_c", "doc_a", 2, ["doc A detail"])])
+        q_unans_near = _make_q("q_unans_1", "unanswerable", [], answerable=False, unans_type="on_topic_near_miss")
+        q_unans_off = _make_q("q_unans_2", "unanswerable", [], answerable=False, unans_type="off_topic")
+
+        rec_multi = evaluate_hits_for_question(q_multi, {6: [(ca, 0.8), (cref, 0.6)]}, metas, k_values=(6,))
+        rec_miss = evaluate_hits_for_question(q_miss, {6: []}, metas, k_values=(6,))
+        rec_near = evaluate_hits_for_question(q_unans_near, {6: [(cb, 0.4)]}, metas, k_values=(6,))
+        rec_off = evaluate_hits_for_question(q_unans_off, {6: []}, metas, k_values=(6,))
+
+        agg = _aggregate_answerable_block([rec_multi, rec_miss, rec_near, rec_off], k=6)
+        # Only 2 answerable questions in denominator; q_multi got 0.5 page/fg recall, q_miss got 0.0 -> mean = 0.25
+        self.assertEqual(agg["question_count"], 2)
+        self.assertAlmostEqual(agg["page_recall_macro"], 0.25)
+        self.assertEqual(agg["multi_paper_question_count"], 1)
+        self.assertAlmostEqual(agg["multi_paper_both_docs_any_req_page_rate"], 0.0)
+        self.assertAlmostEqual(agg["multi_paper_complete_evidence_rate"], 0.0)
+
+        # Now hit both doc_a and doc_b on q_multi
+        rec_multi_full = evaluate_hits_for_question(q_multi, {6: [(ca, 0.8), (cb, 0.7)]}, metas, k_values=(6,))
+        agg_full = _aggregate_answerable_block([rec_multi_full, rec_miss, rec_near, rec_off], k=6)
+        self.assertAlmostEqual(agg_full["multi_paper_both_docs_any_req_page_rate"], 1.0)
+        self.assertAlmostEqual(agg_full["multi_paper_complete_evidence_rate"], 1.0)
+
+        gate_contam = _aggregate_gate_and_contamination([rec_multi, rec_miss, rec_near, rec_off], k=6)
+        gates = gate_contam["retrieval_gate_by_cohort"]
+        self.assertAlmostEqual(gates["answerable"]["empty_hit_rate"], 0.5)
+        self.assertAlmostEqual(gates["on_topic_near_miss"]["empty_hit_rate"], 0.0)
+        self.assertAlmostEqual(gates["off_topic"]["empty_hit_rate"], 1.0)
+
+        contam = gate_contam["contamination"]["all_queries"]
+        self.assertEqual(contam["parser_tagged_references_hits"], 1)
+        self.assertEqual(contam["heuristic_bibliography_hits"], 1)
+        self.assertEqual(contam["total_returned_chunks"], 3)
+
+    def test_parser_evidence_availability_ceiling(self):
+        c1 = ParsedChunk(chunk_id="p1_c1", paper_title="A", section="Methods", page_number=1, text="present anchor here")
+        metas = {id(c1): _make_meta("doc_a", 0, c1)}
+        q = _make_q(
+            "q_ceil",
+            "direct_factual",
+            [
+                _make_ev("ev_ok", "fg1", "doc_a", 1, ["present anchor"]),
+                _make_ev("ev_missing", "fg2", "doc_a", 2, ["missing table anchor"]),
+            ],
+        )
+        ceil = compute_parser_evidence_ceiling([q], metas)
+        self.assertEqual(ceil["required_evidence_available"], 1)
+        self.assertEqual(ceil["required_evidence_total"], 2)
+        self.assertAlmostEqual(ceil["required_evidence_availability_rate"], 0.5)
+        self.assertAlmostEqual(ceil["question_complete_availability_rate"], 0.0)
+        self.assertEqual(len(ceil["missing_by_question"]), 1)
+        self.assertEqual(ceil["missing_by_question"][0]["missing_evidence"][0]["evidence_id"], "ev_missing")
+
+    def test_topk_prefix_consistency_and_divergence_detection(self):
+        chunks = [
+            ParsedChunk(chunk_id=f"p1_c{i}", paper_title="A", section="Body", page_number=1, text=f"sparse attention block latency token {i} benchmark")
+            for i in range(1, 12)
+        ]
+        retriever = HybridChunkRetriever(chunks)
+        h6 = retriever.retrieve("sparse attention block latency benchmark", top_k=6)
+        h10 = retriever.retrieve("sparse attention block latency benchmark", top_k=10)
+        self.assertTrue(check_topk_prefix_consistency(h6, h10, small_k=6)["consistent"])
+
+        # Simulate diverged rank order
+        h10_swapped = list(h10)
+        h10_swapped[0], h10_swapped[1] = h10_swapped[1], h10_swapped[0]
+        div = check_topk_prefix_consistency(h6, h10_swapped, small_k=6)
+        self.assertFalse(div["consistent"])
+
+
+class TestVerificationAndArtifacts(unittest.TestCase):
+    def test_corpus_verification_failures(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf_path = root / "sample.pdf"
+            doc = pymupdf.open()
+            p = doc.new_page()
+            p.insert_text((72, 72), "Hello PaperTrail")
+            doc.save(str(pdf_path))
+            doc.close()
+
+            real_sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+            manifest_path = root / "manifest.json"
+
+            # 1. Valid manifest passes
+            manifest_path.write_text(
+                json.dumps({
+                    "documents": [
+                        {"document_id": "sample", "split": "dev", "path": str(pdf_path), "pages": 1, "sha256": real_sha}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            _, verified, _ = verify_and_load_corpus_manifest(manifest_path, "dev")
+            self.assertTrue(verified["sample"]["verified"])
+
+            # 2. Wrong SHA fails
+            manifest_path.write_text(
+                json.dumps({
+                    "documents": [
+                        {"document_id": "sample", "split": "dev", "path": str(pdf_path), "pages": 1, "sha256": "0" * 64}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(CorpusVerificationError):
+                verify_and_load_corpus_manifest(manifest_path, "dev")
+
+            # 3. Wrong page count fails
+            manifest_path.write_text(
+                json.dumps({
+                    "documents": [
+                        {"document_id": "sample", "split": "dev", "path": str(pdf_path), "pages": 99, "sha256": real_sha}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(CorpusVerificationError):
+                verify_and_load_corpus_manifest(manifest_path, "dev")
+
+            # 4. Missing PDF fails
+            pdf_path.unlink()
+            with self.assertRaises(CorpusVerificationError):
+                verify_and_load_corpus_manifest(manifest_path, "dev")
+
+    def test_save_report_json_refuses_silent_overwrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "report.json"
+            payload = {"dataset": {"split": "dev"}, "git": {"commit_sha": "abc1234"}}
+            saved = save_report_json(payload, output_path=out_file)
+            self.assertTrue(saved.exists())
+            with self.assertRaises(FileExistsError):
+                save_report_json(payload, output_path=out_file)
+
+
+if __name__ == "__main__":
+    unittest.main()

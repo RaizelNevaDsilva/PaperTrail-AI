@@ -1,0 +1,1535 @@
+"""
+Offline retrieval benchmark evaluator for PaperTrail AI (Milestone 5A.3).
+
+Evaluates the existing `parse_pdf_to_chunks` + `HybridChunkRetriever` pipeline
+against annotated retrieval benchmark datasets (`retrieval_dev.json` or `retrieval_test.json`)
+without altering production retrieval ranking, thresholds, or parser behavior.
+
+Run deterministic unit tests:
+    python eval/test_retrieval_benchmark.py
+
+Run development evaluation (after review approval):
+    python eval/retrieval_benchmark.py --split dev
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import importlib.metadata
+import json
+import math
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import unicodedata
+
+import numpy as np
+import pymupdf
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from agents.research_query_skill import HybridChunkRetriever, _STOP_WORDS
+from utils.pdf_parser import ParsedChunk, ParsedDocument, parse_pdf_to_chunks
+
+
+DEFAULT_MANIFEST_PATH = ROOT_DIR / "eval" / "corpus_manifest.json"
+DEFAULT_DATASET_PATHS = {
+    "dev": ROOT_DIR / "eval" / "datasets" / "retrieval_dev.json",
+    "test": ROOT_DIR / "eval" / "datasets" / "retrieval_test.json",
+}
+
+_LIGATURE_MAP = {
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\ufb05": "st",
+    "\ufb06": "st",
+}
+
+_PUNCT_MAP = {
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2212": "-",
+    "\u2013": "-",
+    "\u2014": "-",
+}
+
+_MD_SEPARATOR_ROW_RE = re.compile(
+    r"(?m)^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$"
+)
+_LINE_HYPHEN_WRAP_RE = re.compile(r"([A-Za-z])-\s*\n\s*([a-z])")
+_SEPARATED_DIAERESIS_BETWEEN_ALPHA_RE = re.compile(
+    r"([A-Za-z])\s*\u00a8\s*([A-Za-z])"
+)
+_LEADING_SEPARATED_DIAERESIS_RE = re.compile(r"\u00a8\s*([A-Za-z])")
+_SPACED_COMBINING_DIAERESIS_RE = re.compile(r"(?:(?<=\s)|^)\u0308(?=[A-Za-z])")
+
+# Heuristic bibliography signals used solely as a complementary check alongside
+# parser `section == "References"` labels. Known limitations: dense Related Work
+# prose with multiple inline proceedings/year citations can trigger false positives,
+# while short tail fragments with 1 citation can produce false negatives.
+_BIB_PATTERNS = (
+    re.compile(r"\barxiv\s+preprint\b|\barxiv:\d{4}\.\d{4,5}", re.IGNORECASE),
+    re.compile(r"\b(?:in\s+)?proceedings\s+of\b|\badvances\s+in\s+neural\b", re.IGNORECASE),
+    re.compile(r"\bet\s+al\.", re.IGNORECASE),
+    re.compile(r"\bpp\.\s*\d+\s*[-–]\s*\d+|\bpages\s+\d+\s*[-–]\s*\d+", re.IGNORECASE),
+    re.compile(r"(?:^|\s)\[\d{1,3}\]\s+[A-Z]"),
+    re.compile(r"(?:19|20)\d{2}[a-z]?\."),
+)
+
+
+class CorpusVerificationError(RuntimeError):
+    """Raised when corpus manifest SHA-256 or page-count checks fail."""
+
+
+class DatasetValidationError(ValueError):
+    """Raised when the benchmark dataset fails schema or manifest consistency checks."""
+
+
+@dataclass(frozen=True)
+class ChunkMeta:
+    """Collision-safe sidecar metadata bound to a specific ParsedChunk instance."""
+
+    document_id: str
+    global_idx: int
+    global_chunk_key: str
+    pdf_page: int
+    section: str
+    is_table: bool
+    norm_text: str
+
+
+# ---------------------------------------------------------------------------
+# Normalization & Anchor Matching
+# ---------------------------------------------------------------------------
+
+
+def _fold_ascii_latin_combining_marks(text: str) -> str:
+    """
+    Decomposes via NFD and strips Unicode combining marks (category `Mn`) only
+    when attached to an ASCII Latin base character (`A-Z` or `a-z`), then
+    recomposes remaining sequences via NFC so Greek letters and non-Latin
+    combining marks remain intact.
+    """
+    decomposed = unicodedata.normalize("NFD", text)
+    out: List[str] = []
+    last_base: Optional[str] = None
+
+    for ch in decomposed:
+        cat = unicodedata.category(ch)
+        if cat == "Mn":
+            if last_base is not None and (
+                ("A" <= last_base <= "Z") or ("a" <= last_base <= "z")
+            ):
+                continue
+            out.append(ch)
+        else:
+            out.append(ch)
+            if not cat.startswith("M"):
+                last_base = ch
+
+    return unicodedata.normalize("NFC", "".join(out))
+
+
+def normalize_for_eval(text: str) -> str:
+    """
+    Conservative text normalization shared identically across parsed chunks
+    and gold match anchors. Preserves decimals, negative signs, percentages,
+    Greek symbols, and mathematical notation while handling PDF artifacts.
+    """
+    if not text:
+        return ""
+
+    s = text.replace("\u00ad", "")
+    s = _LINE_HYPHEN_WRAP_RE.sub(r"\1\2", s)
+
+    for src, dst in _LIGATURE_MAP.items():
+        s = s.replace(src, dst)
+    for src, dst in _PUNCT_MAP.items():
+        s = s.replace(src, dst)
+
+    s = _MD_SEPARATOR_ROW_RE.sub(" ", s)
+    s = s.replace("|", " ")
+
+    # Explicitly handle PyMuPDF's separated diaeresis artifacts (e.g. Nystr¨omformer)
+    s = _SEPARATED_DIAERESIS_BETWEEN_ALPHA_RE.sub(r"\1\2", s)
+    s = _LEADING_SEPARATED_DIAERESIS_RE.sub(r"\1", s)
+    s = _SPACED_COMBINING_DIAERESIS_RE.sub("", s)
+
+    s = _fold_ascii_latin_combining_marks(s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def anchor_matches_text(anchor_norm: str, text_norm: str) -> bool:
+    """
+    Checks whether `anchor_norm` matches `text_norm`, enforcing numeric-boundary
+    protection whenever the anchor begins or ends with an ASCII digit.
+
+    For example, `"1.21"` matches `"gain of 1.21."` or `"1.21%"` cleanly, while
+    refusing false prefix/suffix hits inside `"1.215"`, `"11.21"`, `"1.210"`,
+    or `"1.21.5"`.
+    """
+    if not anchor_norm or not text_norm:
+        return False
+
+    starts_digit = anchor_norm[0].isdigit()
+    ends_digit = anchor_norm[-1].isdigit()
+
+    if not starts_digit and not ends_digit:
+        return anchor_norm in text_norm
+
+    prefix = r"(?<!\d)(?<!\d\.)" if starts_digit else ""
+    suffix = r"(?!\d)(?!\.\d)" if ends_digit else ""
+    pattern = prefix + re.escape(anchor_norm) + suffix
+    return re.search(pattern, text_norm) is not None
+
+
+def is_heuristic_bibliography(text: str) -> bool:
+    """Checks structural bibliography density as a secondary diagnostic."""
+    hits = sum(1 for pat in _BIB_PATTERNS if pat.search(text or ""))
+    return hits >= 2
+
+
+# ---------------------------------------------------------------------------
+# Verification & Loading
+# ---------------------------------------------------------------------------
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            block = fh.read(65536)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def verify_and_load_corpus_manifest(
+    manifest_path: Path,
+    split: str,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], float]:
+    """
+    Verifies SHA-256 checksums and PyMuPDF page counts for every document in the
+    selected split against `manifest_path`.
+    """
+    t0 = time.perf_counter()
+    if not manifest_path.exists():
+        raise CorpusVerificationError(f"Corpus manifest not found: {manifest_path}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    split_docs = [d for d in manifest.get("documents", []) if d.get("split") == split]
+    if not split_docs:
+        raise CorpusVerificationError(
+            f"No documents found for split '{split}' in {manifest_path}"
+        )
+
+    verified_docs: Dict[str, Dict[str, Any]] = {}
+    for entry in split_docs:
+        doc_id = entry["document_id"]
+        rel_or_abs = Path(entry["path"])
+        pdf_path = rel_or_abs if rel_or_abs.is_absolute() else (ROOT_DIR / rel_or_abs)
+        if not pdf_path.exists():
+            raise CorpusVerificationError(
+                f"Corpus PDF missing for '{doc_id}': {pdf_path}"
+            )
+
+        actual_sha = _sha256_file(pdf_path)
+        expected_sha = entry.get("sha256")
+        if actual_sha != expected_sha:
+            raise CorpusVerificationError(
+                f"SHA-256 mismatch for '{doc_id}' ({pdf_path}): "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
+
+        with pymupdf.open(str(pdf_path)) as doc:
+            actual_pages = len(doc)
+        expected_pages = int(entry["pages"])
+        if actual_pages != expected_pages:
+            raise CorpusVerificationError(
+                f"Page count mismatch for '{doc_id}' ({pdf_path}): "
+                f"expected {expected_pages}, got {actual_pages}"
+            )
+
+        verified_docs[doc_id] = {
+            **entry,
+            "resolved_path": str(pdf_path),
+            "verified_sha256": actual_sha,
+            "verified_pages": actual_pages,
+            "verified": True,
+        }
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return manifest, verified_docs, elapsed_ms
+
+
+def load_and_validate_dataset(
+    dataset_path: Path,
+    split: str,
+    verified_docs: Dict[str, Dict[str, Any]],
+) -> Tuple[Dict[str, Any], str]:
+    """Loads a retrieval benchmark JSON dataset and validates schema integrity."""
+    if not dataset_path.exists():
+        raise DatasetValidationError(f"Dataset file not found: {dataset_path}")
+
+    dataset_sha = _sha256_file(dataset_path)
+    data = json.loads(dataset_path.read_text(encoding="utf-8"))
+
+    for key in ("dataset_version", "split", "corpus_manifest", "questions"):
+        if key not in data:
+            raise DatasetValidationError(f"Dataset missing top-level field '{key}'")
+
+    if data["split"] != split:
+        raise DatasetValidationError(
+            f"Dataset split '{data['split']}' does not match requested split '{split}'"
+        )
+
+    questions = data["questions"]
+    if not isinstance(questions, list) or not questions:
+        raise DatasetValidationError("Dataset 'questions' must be a non-empty list")
+
+    seen_qids: Set[str] = set()
+    seen_ev_ids: Set[str] = set()
+
+    for q in questions:
+        for req_q_key in (
+            "question_id",
+            "question",
+            "category",
+            "answerable",
+            "unanswerable_type",
+            "expected_answer",
+            "gold_evidence",
+            "absence_verification",
+            "annotation_notes",
+        ):
+            if req_q_key not in q:
+                raise DatasetValidationError(
+                    f"Question missing field '{req_q_key}': {q.get('question_id')}"
+                )
+
+        qid = q["question_id"]
+        if qid in seen_qids:
+            raise DatasetValidationError(f"Duplicate question_id: {qid}")
+        seen_qids.add(qid)
+
+        if not isinstance(q["answerable"], bool):
+            raise DatasetValidationError(f"{qid}: 'answerable' must be boolean")
+
+        evs = q["gold_evidence"]
+        if not isinstance(evs, list):
+            raise DatasetValidationError(f"{qid}: 'gold_evidence' must be a list")
+
+        if q["answerable"]:
+            if not any(ev.get("requirement") == "required" for ev in evs):
+                raise DatasetValidationError(
+                    f"{qid}: answerable question has no required gold evidence"
+                )
+        else:
+            if len(evs) != 0:
+                raise DatasetValidationError(
+                    f"{qid}: unanswerable question must have empty gold_evidence"
+                )
+            if q["unanswerable_type"] not in ("on_topic_near_miss", "off_topic"):
+                raise DatasetValidationError(
+                    f"{qid}: invalid unanswerable_type '{q['unanswerable_type']}'"
+                )
+
+        for ev in evs:
+            for req_ev_key in (
+                "evidence_id",
+                "fact_group",
+                "requirement",
+                "document_id",
+                "pdf_page",
+                "section_or_table",
+                "quote_or_cells",
+                "supported_claim",
+                "match_anchors",
+            ):
+                if req_ev_key not in ev:
+                    raise DatasetValidationError(
+                        f"{qid}: evidence missing '{req_ev_key}'"
+                    )
+
+            ev_id = ev["evidence_id"]
+            if ev_id in seen_ev_ids:
+                raise DatasetValidationError(f"Duplicate evidence_id: {ev_id}")
+            seen_ev_ids.add(ev_id)
+
+            if ev["requirement"] not in ("required", "optional"):
+                raise DatasetValidationError(
+                    f"{ev_id}: invalid requirement '{ev['requirement']}'"
+                )
+            if not str(ev["fact_group"]).strip():
+                raise DatasetValidationError(f"{ev_id}: empty fact_group")
+
+            doc_id = ev["document_id"]
+            if doc_id not in verified_docs:
+                raise DatasetValidationError(
+                    f"{ev_id}: document_id '{doc_id}' not in verified split corpus "
+                    f"{sorted(verified_docs.keys())}"
+                )
+            page = ev["pdf_page"]
+            max_page = verified_docs[doc_id]["verified_pages"]
+            if not isinstance(page, int) or not (1 <= page <= max_page):
+                raise DatasetValidationError(
+                    f"{ev_id}: pdf_page {page} out of range 1..{max_page} for '{doc_id}'"
+                )
+
+            anchors = ev["match_anchors"]
+            if not isinstance(anchors, list) or not anchors or any(
+                not isinstance(a, str) or not a.strip() for a in anchors
+            ):
+                raise DatasetValidationError(
+                    f"{ev_id}: match_anchors must be a non-empty list of strings"
+                )
+
+    return data, dataset_sha
+
+
+# ---------------------------------------------------------------------------
+# Corpus Indexing & Sidecar Registry
+# ---------------------------------------------------------------------------
+
+
+def build_corpus_index(
+    verified_docs: Dict[str, Dict[str, Any]],
+    max_chunk_chars: int = 1800,
+    overlap_chars: int = 150,
+    parser_fn=parse_pdf_to_chunks,
+) -> Tuple[
+    List[ParsedChunk],
+    Dict[int, ChunkMeta],
+    HybridChunkRetriever,
+    Dict[str, Any],
+]:
+    """
+    Parses corpus documents in manifest order, builds a collision-safe sidecar
+    registry keyed by `id(chunk)`, and constructs one `HybridChunkRetriever`.
+    """
+    all_chunks: List[ParsedChunk] = []
+    sidecar_by_id: Dict[int, ChunkMeta] = {}
+    parse_per_doc_ms: Dict[str, float] = {}
+    chunk_counts_per_doc: Dict[str, int] = {}
+
+    t_parse_start = time.perf_counter()
+    for doc_id, info in verified_docs.items():
+        t_doc = time.perf_counter()
+        parsed: ParsedDocument = parser_fn(
+            info["resolved_path"],
+            max_chunk_chars=max_chunk_chars,
+            overlap_chars=overlap_chars,
+        )
+        parse_per_doc_ms[doc_id] = (time.perf_counter() - t_doc) * 1000.0
+        chunk_counts_per_doc[doc_id] = len(parsed.chunks)
+
+        for local_idx, chunk in enumerate(parsed.chunks):
+            global_idx = len(all_chunks)
+            all_chunks.append(chunk)
+            sidecar_by_id[id(chunk)] = ChunkMeta(
+                document_id=doc_id,
+                global_idx=global_idx,
+                global_chunk_key=f"{doc_id}::{chunk.chunk_id}#{local_idx}",
+                pdf_page=int(chunk.page_number),
+                section=chunk.section,
+                is_table=bool(chunk.is_table),
+                norm_text=normalize_for_eval(chunk.text),
+            )
+
+    pdf_parse_total_ms = (time.perf_counter() - t_parse_start) * 1000.0
+
+    t_idx = time.perf_counter()
+    retriever = HybridChunkRetriever(all_chunks)
+    index_build_ms = (time.perf_counter() - t_idx) * 1000.0
+
+    timing_and_counts = {
+        "pdf_parse_total_ms": pdf_parse_total_ms,
+        "pdf_parse_per_doc_ms": parse_per_doc_ms,
+        "index_build_ms": index_build_ms,
+        "total_chunks": len(all_chunks),
+        "chunks_per_doc": chunk_counts_per_doc,
+    }
+    return all_chunks, sidecar_by_id, retriever, timing_and_counts
+
+
+def resolve_hit_meta(
+    chunk: ParsedChunk, sidecar_by_id: Dict[int, ChunkMeta]
+) -> ChunkMeta:
+    """Resolves a returned ParsedChunk instance via the identity sidecar registry."""
+    meta = sidecar_by_id.get(id(chunk))
+    if meta is None:
+        raise KeyError(
+            f"Returned chunk instance {chunk.chunk_id!r} could not be resolved in sidecar registry."
+        )
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# Parser Evidence Coverage Ceiling
+# ---------------------------------------------------------------------------
+
+
+def evaluate_evidence_against_metas(
+    ev: Dict[str, Any],
+    metas: Sequence[ChunkMeta],
+) -> Dict[str, Any]:
+    """
+    Checks which normalized `match_anchors` of evidence item `ev` appear across
+    the supplied `ChunkMeta` collection on matching `(document_id, pdf_page)`.
+    """
+    anchors = ev["match_anchors"]
+    doc_id = ev["document_id"]
+    pdf_page = int(ev["pdf_page"])
+
+    matching_page_metas = [
+        m for m in metas if m.document_id == doc_id and m.pdf_page == pdf_page
+    ]
+
+    matched_anchors: List[str] = []
+    missing_anchors: List[str] = []
+    for anchor in anchors:
+        a_norm = normalize_for_eval(anchor)
+        if any(anchor_matches_text(a_norm, m.norm_text) for m in matching_page_metas):
+            matched_anchors.append(anchor)
+        else:
+            missing_anchors.append(anchor)
+
+    total = len(anchors)
+    hit_count = len(matched_anchors)
+    strict_match = total > 0 and hit_count == total
+    any_match = hit_count >= 1
+    ratio = hit_count / total if total else 0.0
+
+    return {
+        "evidence_id": ev["evidence_id"],
+        "fact_group": ev["fact_group"],
+        "requirement": ev["requirement"],
+        "document_id": doc_id,
+        "pdf_page": pdf_page,
+        "page_hit": len(matching_page_metas) > 0,
+        "strict_match": strict_match,
+        "any_match": any_match,
+        "anchor_ratio": ratio,
+        "matched_anchor_count": hit_count,
+        "total_anchor_count": total,
+        "missing_anchors": missing_anchors,
+    }
+
+
+def _evaluate_fact_groups(
+    required_evs: Sequence[Dict[str, Any]],
+    ev_results_by_id: Dict[str, Dict[str, Any]],
+    match_key: str = "strict_match",
+) -> Tuple[int, int, Dict[str, bool]]:
+    """
+    OR semantics within the same required `fact_group`; AND semantics across
+    distinct required `fact_group`s. Optional evidence is excluded.
+    """
+    by_group: Dict[str, List[Dict[str, Any]]] = {}
+    for ev in required_evs:
+        by_group.setdefault(ev["fact_group"], []).append(ev)
+
+    group_status: Dict[str, bool] = {}
+    for fg, group_evs in by_group.items():
+        group_status[fg] = any(
+            ev_results_by_id[ev["evidence_id"]][match_key] for ev in group_evs
+        )
+
+    covered = sum(1 for ok in group_status.values() if ok)
+    return covered, len(by_group), group_status
+
+
+def compute_parser_evidence_ceiling(
+    questions: Sequence[Dict[str, Any]],
+    sidecar_by_id: Dict[int, ChunkMeta],
+) -> Dict[str, Any]:
+    """
+    Checks before ranking whether each required evidence item's anchors are
+    present anywhere in parsed chunks of its matching document and physical page.
+    """
+    all_metas = list(sidecar_by_id.values())
+
+    req_ev_avail = 0
+    req_ev_total = 0
+    req_fg_avail = 0
+    req_fg_total = 0
+    q_complete_avail = 0
+    answerable_count = 0
+    missing_by_question: List[Dict[str, Any]] = []
+
+    for q in questions:
+        if not q["answerable"]:
+            continue
+        answerable_count += 1
+        req_evs = [ev for ev in q["gold_evidence"] if ev["requirement"] == "required"]
+
+        ev_res_map: Dict[str, Dict[str, Any]] = {}
+        q_missing_evs: List[Dict[str, Any]] = []
+        for ev in req_evs:
+            res = evaluate_evidence_against_metas(ev, all_metas)
+            ev_res_map[ev["evidence_id"]] = res
+            req_ev_total += 1
+            if res["strict_match"]:
+                req_ev_avail += 1
+            else:
+                q_missing_evs.append({
+                    "evidence_id": ev["evidence_id"],
+                    "fact_group": ev["fact_group"],
+                    "document_id": ev["document_id"],
+                    "pdf_page": ev["pdf_page"],
+                    "page_chunks_present": res["page_hit"],
+                    "missing_anchors": res["missing_anchors"],
+                })
+
+        fg_cov, fg_tot, _ = _evaluate_fact_groups(req_evs, ev_res_map, "strict_match")
+        req_fg_avail += fg_cov
+        req_fg_total += fg_tot
+        if fg_tot > 0 and fg_cov == fg_tot:
+            q_complete_avail += 1
+
+        if q_missing_evs:
+            missing_by_question.append({
+                "question_id": q["question_id"],
+                "category": q["category"],
+                "missing_evidence": q_missing_evs,
+            })
+
+    return {
+        "answerable_questions": answerable_count,
+        "required_evidence_available": req_ev_avail,
+        "required_evidence_total": req_ev_total,
+        "required_evidence_availability_rate": (
+            req_ev_avail / req_ev_total if req_ev_total else 0.0
+        ),
+        "required_fact_groups_available": req_fg_avail,
+        "required_fact_groups_total": req_fg_total,
+        "required_fact_group_availability_rate": (
+            req_fg_avail / req_fg_total if req_fg_total else 0.0
+        ),
+        "questions_completely_available": q_complete_avail,
+        "question_complete_availability_rate": (
+            q_complete_avail / answerable_count if answerable_count else 0.0
+        ),
+        "missing_by_question": missing_by_question,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Per-Question Retrieval Metric Computation
+# ---------------------------------------------------------------------------
+
+
+def _score_summary(scores: Sequence[float]) -> Dict[str, Any]:
+    if not scores:
+        return {
+            "count": 0,
+            "min": None,
+            "p25": None,
+            "median": None,
+            "mean": None,
+            "p75": None,
+            "max": None,
+        }
+    arr = np.asarray(scores, dtype=np.float64)
+    return {
+        "count": int(arr.size),
+        "min": float(np.min(arr)),
+        "p25": float(np.percentile(arr, 25)),
+        "median": float(np.median(arr)),
+        "mean": float(np.mean(arr)),
+        "p75": float(np.percentile(arr, 75)),
+        "max": float(np.max(arr)),
+    }
+
+
+def _latency_summary(latencies_ms: Sequence[float]) -> Dict[str, Optional[float]]:
+    if not latencies_ms:
+        return {"min": None, "median": None, "mean": None, "p95": None, "max": None}
+    arr = np.asarray(latencies_ms, dtype=np.float64)
+    return {
+        "min": float(np.min(arr)),
+        "median": float(np.median(arr)),
+        "mean": float(np.mean(arr)),
+        "p95": float(np.percentile(arr, 95)),
+        "max": float(np.max(arr)),
+    }
+
+
+def evaluate_hits_for_question(
+    q: Dict[str, Any],
+    hits_by_k: Dict[int, List[Tuple[ParsedChunk, float]]],
+    sidecar_by_id: Dict[int, ChunkMeta],
+    anchor_match_mode: str = "all",
+    k_values: Sequence[int] = (6, 10),
+) -> Dict[str, Any]:
+    """
+    Computes all metrics for a single question from pre-fetched retriever hits.
+    Preserves both raw numerators/denominators and fractional scores.
+    """
+    gold_evs = q["gold_evidence"]
+    req_evs = [ev for ev in gold_evs if ev["requirement"] == "required"]
+    opt_evs = [ev for ev in gold_evs if ev["requirement"] == "optional"]
+    req_pages: Set[Tuple[str, int]] = {
+        (ev["document_id"], int(ev["pdf_page"])) for ev in req_evs
+    }
+    all_pages: Set[Tuple[str, int]] = {
+        (ev["document_id"], int(ev["pdf_page"])) for ev in gold_evs
+    }
+    req_docs: Set[str] = {ev["document_id"] for ev in req_evs}
+
+    match_key = "strict_match" if anchor_match_mode == "all" else "any_match"
+
+    per_k_results: Dict[int, Dict[str, Any]] = {}
+    for k in k_values:
+        hits = hits_by_k[k]
+        hit_metas = [resolve_hit_meta(chunk, sidecar_by_id) for chunk, _ in hits]
+        hit_scores = [float(score) for _, score in hits]
+        retrieved_pages = {(m.document_id, m.pdf_page) for m in hit_metas}
+
+        duplicate_page_hits = max(0, len(hit_metas) - len(retrieved_pages))
+        parser_ref_hits = sum(1 for m in hit_metas if m.section == "References")
+        heuristic_bib_hits = sum(
+            1 for chunk, _ in hits if is_heuristic_bibliography(chunk.text)
+        )
+
+        # Page MRR@k: first rank whose (document_id, pdf_page) matches a required page
+        page_mrr = 0.0
+        for rank, meta in enumerate(hit_metas, start=1):
+            if (meta.document_id, meta.pdf_page) in req_pages:
+                page_mrr = 1.0 / rank
+                break
+
+        # Evidence matching over union of retrieved chunks in top-k
+        ev_res_map: Dict[str, Dict[str, Any]] = {}
+        for ev in req_evs:
+            ev_res_map[ev["evidence_id"]] = evaluate_evidence_against_metas(
+                ev, hit_metas
+            )
+
+        opt_res_map: Dict[str, Dict[str, Any]] = {}
+        for ev in opt_evs:
+            opt_res_map[ev["evidence_id"]] = evaluate_evidence_against_metas(
+                ev, hit_metas
+            )
+
+        # Prefix reciprocal ranks over top-k:
+        #   1) strict_first_complete_ev_rr: smallest rank r where prefix 1..r strictly
+        #      completes all anchors of at least one required evidence item
+        #   2) any_first_anchor_rr: smallest rank r matching >= 1 anchor of a required item
+        strict_ev_mrr = 0.0
+        any_ev_mrr = 0.0
+        if req_evs:
+            for r in range(1, len(hit_metas) + 1):
+                prefix_metas = hit_metas[:r]
+                if any_ev_mrr == 0.0 and any(
+                    evaluate_evidence_against_metas(ev, prefix_metas)["any_match"]
+                    for ev in req_evs
+                ):
+                    any_ev_mrr = 1.0 / r
+                if strict_ev_mrr == 0.0 and any(
+                    evaluate_evidence_against_metas(ev, prefix_metas)["strict_match"]
+                    for ev in req_evs
+                ):
+                    strict_ev_mrr = 1.0 / r
+                if any_ev_mrr > 0.0 and strict_ev_mrr > 0.0:
+                    break
+
+        fg_cov_strict, fg_tot, _ = _evaluate_fact_groups(
+            req_evs, ev_res_map, "strict_match"
+        )
+        fg_cov_any, _, _ = _evaluate_fact_groups(req_evs, ev_res_map, "any_match")
+        fg_cov_primary = fg_cov_strict if anchor_match_mode == "all" else fg_cov_any
+
+        req_page_hits = len(retrieved_pages & req_pages)
+        all_page_hits = len(retrieved_pages & all_pages)
+        strict_ev_hits = sum(1 for r in ev_res_map.values() if r["strict_match"])
+        any_ev_hits = sum(1 for r in ev_res_map.values() if r["any_match"])
+        anchor_ratio_mean = (
+            sum(r["anchor_ratio"] for r in ev_res_map.values()) / len(req_evs)
+            if req_evs
+            else None
+        )
+        opt_ev_hits = sum(1 for r in opt_res_map.values() if r[match_key])
+
+        # Multi-paper diagnostics when required evidence spans >= 2 documents
+        both_docs_any_req_page = None
+        both_docs_complete_fg = None
+        if len(req_docs) >= 2:
+            docs_with_page = {doc for (doc, _) in (retrieved_pages & req_pages)}
+            both_docs_any_req_page = docs_with_page == req_docs
+
+            docs_complete = True
+            for d_id in req_docs:
+                doc_evs = [ev for ev in req_evs if ev["document_id"] == d_id]
+                d_cov, d_tot, _ = _evaluate_fact_groups(doc_evs, ev_res_map, match_key)
+                if d_tot == 0 or d_cov != d_tot:
+                    docs_complete = False
+                    break
+            both_docs_complete_fg = docs_complete and (fg_tot > 0 and fg_cov_primary == fg_tot)
+
+        # Annotate per-hit metadata for JSON inspection
+        serialized_hits = []
+        for rank, ((chunk, score), meta) in enumerate(zip(hits, hit_metas), start=1):
+            matched_req_strict = [
+                ev["evidence_id"]
+                for ev in req_evs
+                if evaluate_evidence_against_metas(ev, [meta])["strict_match"]
+            ]
+            matched_req_any = [
+                ev["evidence_id"]
+                for ev in req_evs
+                if evaluate_evidence_against_metas(ev, [meta])["any_match"]
+            ]
+            serialized_hits.append({
+                "rank": rank,
+                "document_id": meta.document_id,
+                "global_chunk_key": meta.global_chunk_key,
+                "chunk_id": chunk.chunk_id,
+                "pdf_page": meta.pdf_page,
+                "section": meta.section,
+                "is_table": meta.is_table,
+                "score": float(score),
+                "matched_req_ev_strict_single_chunk": matched_req_strict,
+                "matched_req_ev_any_single_chunk": matched_req_any,
+            })
+
+        per_k_results[k] = {
+            "k": k,
+            "returned_count": len(hits),
+            "empty_hits": len(hits) == 0,
+            "top1_score": hit_scores[0] if hit_scores else None,
+            "topk_scores": hit_scores,
+            "duplicate_page_hits": duplicate_page_hits,
+            "parser_tagged_references_hits": parser_ref_hits,
+            "heuristic_bibliography_hits": heuristic_bib_hits,
+            "hits": serialized_hits,
+            # Numerators & denominators for answerable queries (None when unanswerable)
+            "req_page_hits": req_page_hits if q["answerable"] else None,
+            "req_page_total": len(req_pages) if q["answerable"] else None,
+            "page_recall": (
+                (req_page_hits / len(req_pages)) if (q["answerable"] and req_pages) else None
+            ),
+            "all_page_hits": all_page_hits if q["answerable"] else None,
+            "all_page_total": len(all_pages) if q["answerable"] else None,
+            "strict_ev_hits": strict_ev_hits if q["answerable"] else None,
+            "any_ev_hits": any_ev_hits if q["answerable"] else None,
+            "req_ev_total": len(req_evs) if q["answerable"] else None,
+            "strict_ev_recall": (
+                (strict_ev_hits / len(req_evs)) if (q["answerable"] and req_evs) else None
+            ),
+            "any_ev_recall": (
+                (any_ev_hits / len(req_evs)) if (q["answerable"] and req_evs) else None
+            ),
+            "anchor_ratio_mean": anchor_ratio_mean if q["answerable"] else None,
+            "page_mrr": page_mrr if q["answerable"] else None,
+            "strict_ev_mrr": strict_ev_mrr if q["answerable"] else None,
+            "any_ev_mrr": any_ev_mrr if q["answerable"] else None,
+            "req_fg_covered": fg_cov_primary if q["answerable"] else None,
+            "req_fg_covered_strict": fg_cov_strict if q["answerable"] else None,
+            "req_fg_total": fg_tot if q["answerable"] else None,
+            "req_fg_coverage": (
+                (fg_cov_primary / fg_tot) if (q["answerable"] and fg_tot) else None
+            ),
+            "complete_evidence_covered": (
+                (fg_cov_primary == fg_tot and fg_tot > 0) if q["answerable"] else None
+            ),
+            "opt_ev_hits": opt_ev_hits if q["answerable"] else None,
+            "opt_ev_total": len(opt_evs) if q["answerable"] else None,
+            "both_docs_any_req_page": both_docs_any_req_page,
+            "both_docs_complete_fg": both_docs_complete_fg,
+            "is_multi_paper": len(req_docs) >= 2,
+        }
+
+    return {
+        "question_id": q["question_id"],
+        "category": q["category"],
+        "answerable": q["answerable"],
+        "unanswerable_type": q["unanswerable_type"],
+        "required_docs": sorted(req_docs),
+        "by_k": per_k_results,
+    }
+
+
+def _aggregate_answerable_block(
+    q_records: Sequence[Dict[str, Any]], k: int
+) -> Dict[str, Any]:
+    ans = [r for r in q_records if r["answerable"]]
+    if not ans:
+        return {"question_count": 0}
+
+    def _mean(field: str) -> Optional[float]:
+        vals = [r["by_k"][k][field] for r in ans if r["by_k"][k][field] is not None]
+        return float(sum(vals) / len(vals)) if vals else None
+
+    def _bool_rate(field: str) -> Optional[float]:
+        vals = [1.0 if r["by_k"][k][field] else 0.0 for r in ans if r["by_k"][k][field] is not None]
+        return float(sum(vals) / len(vals)) if vals else None
+
+    multi = [r for r in ans if r["by_k"][k]["is_multi_paper"]]
+    multi_any_page = (
+        sum(1.0 for r in multi if r["by_k"][k]["both_docs_any_req_page"]) / len(multi)
+        if multi
+        else None
+    )
+    multi_complete = (
+        sum(1.0 for r in multi if r["by_k"][k]["both_docs_complete_fg"]) / len(multi)
+        if multi
+        else None
+    )
+
+    total_req_evs = sum(r["by_k"][k]["req_ev_total"] or 0 for r in ans)
+    total_strict_ev_hits = sum(r["by_k"][k]["strict_ev_hits"] or 0 for r in ans)
+    total_req_pages = sum(r["by_k"][k]["req_page_total"] or 0 for r in ans)
+    total_req_page_hits = sum(r["by_k"][k]["req_page_hits"] or 0 for r in ans)
+    total_returned = sum(r["by_k"][k]["returned_count"] for r in ans)
+    total_dup_pages = sum(r["by_k"][k]["duplicate_page_hits"] for r in ans)
+
+    return {
+        "question_count": len(ans),
+        "page_recall_macro": _mean("page_recall"),
+        "page_recall_micro": (
+            total_req_page_hits / total_req_pages if total_req_pages else None
+        ),
+        "strict_evidence_anchor_recall_macro": _mean("strict_ev_recall"),
+        "strict_evidence_anchor_recall_micro": (
+            total_strict_ev_hits / total_req_evs if total_req_evs else None
+        ),
+        "any_anchor_recall_macro": _mean("any_ev_recall"),
+        "anchor_coverage_ratio_macro": _mean("anchor_ratio_mean"),
+        "page_mrr": _mean("page_mrr"),
+        "strict_evidence_mrr": _mean("strict_ev_mrr"),
+        "any_anchor_mrr": _mean("any_ev_mrr"),
+        "required_fact_group_coverage_macro": _mean("req_fg_coverage"),
+        "complete_evidence_coverage_rate": _bool_rate("complete_evidence_covered"),
+        "multi_paper_question_count": len(multi),
+        "multi_paper_both_docs_any_req_page_rate": multi_any_page,
+        "multi_paper_complete_evidence_rate": multi_complete,
+        "duplicate_page_hits_total": total_dup_pages,
+        "duplicate_page_rate_over_returned": (
+            total_dup_pages / total_returned if total_returned else 0.0
+        ),
+        "duplicate_page_hits_mean_per_query": total_dup_pages / len(ans),
+    }
+
+
+def _aggregate_gate_and_contamination(
+    q_records: Sequence[Dict[str, Any]], k: int
+) -> Dict[str, Any]:
+    cohorts = {
+        "answerable": [r for r in q_records if r["answerable"]],
+        "on_topic_near_miss": [
+            r
+            for r in q_records
+            if not r["answerable"] and r["unanswerable_type"] == "on_topic_near_miss"
+        ],
+        "off_topic": [
+            r
+            for r in q_records
+            if not r["answerable"] and r["unanswerable_type"] == "off_topic"
+        ],
+    }
+
+    gate_stats: Dict[str, Any] = {}
+    for name, items in cohorts.items():
+        if not items:
+            gate_stats[name] = {"question_count": 0}
+            continue
+        empty_n = sum(1 for r in items if r["by_k"][k]["empty_hits"])
+        ret_counts = [r["by_k"][k]["returned_count"] for r in items]
+        top1_scores = [
+            r["by_k"][k]["top1_score"]
+            for r in items
+            if r["by_k"][k]["top1_score"] is not None
+        ]
+        all_topk_scores = [s for r in items for s in r["by_k"][k]["topk_scores"]]
+        gate_stats[name] = {
+            "question_count": len(items),
+            "empty_hit_count": empty_n,
+            "empty_hit_rate": empty_n / len(items),
+            "mean_returned_hits": sum(ret_counts) / len(items),
+            "returned_hit_counts": ret_counts,
+            "gated_top1_scores": _score_summary(top1_scores),
+            "gated_topk_scores": _score_summary(all_topk_scores),
+        }
+
+    # Contamination metrics (all questions + answerable-only)
+    all_returned = sum(r["by_k"][k]["returned_count"] for r in q_records)
+    all_ref = sum(r["by_k"][k]["parser_tagged_references_hits"] for r in q_records)
+    all_bib = sum(r["by_k"][k]["heuristic_bibliography_hits"] for r in q_records)
+
+    ans = cohorts["answerable"]
+    ans_returned = sum(r["by_k"][k]["returned_count"] for r in ans)
+    ans_ref = sum(r["by_k"][k]["parser_tagged_references_hits"] for r in ans)
+    ans_bib = sum(r["by_k"][k]["heuristic_bibliography_hits"] for r in ans)
+
+    contamination = {
+        "all_queries": {
+            "total_returned_chunks": all_returned,
+            "parser_tagged_references_hits": all_ref,
+            "parser_tagged_references_rate": all_ref / all_returned if all_returned else 0.0,
+            "heuristic_bibliography_hits": all_bib,
+            "heuristic_bibliography_rate": all_bib / all_returned if all_returned else 0.0,
+            "queries_with_any_parser_ref_hit": sum(
+                1 for r in q_records if r["by_k"][k]["parser_tagged_references_hits"] > 0
+            ),
+        },
+        "answerable_queries": {
+            "total_returned_chunks": ans_returned,
+            "parser_tagged_references_hits": ans_ref,
+            "parser_tagged_references_rate": ans_ref / ans_returned if ans_returned else 0.0,
+            "heuristic_bibliography_hits": ans_bib,
+            "heuristic_bibliography_rate": ans_bib / ans_returned if ans_returned else 0.0,
+        },
+        "note": (
+            "Heuristic bibliography classification is secondary to parser "
+            "section=='References' because dense Related Work discussions can "
+            "trigger false positives and short citation tails can cause false negatives."
+        ),
+    }
+
+    return {"retrieval_gate_by_cohort": gate_stats, "contamination": contamination}
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Evaluation Runner
+# ---------------------------------------------------------------------------
+
+
+def check_topk_prefix_consistency(
+    hits_small: List[Tuple[ParsedChunk, float]],
+    hits_large: List[Tuple[ParsedChunk, float]],
+    small_k: int = 6,
+    tol: float = 1e-12,
+) -> Dict[str, Any]:
+    """
+    Verifies whether `retrieve(q, top_k=small_k)` matches the first `small_k`
+    items of an independent `retrieve(q, top_k=large_k)` call in both object
+    identity order and floating-point score.
+    """
+    prefix = hits_large[:small_k]
+    if len(hits_small) != len(prefix):
+        return {
+            "consistent": False,
+            "reason": f"Length mismatch: top_{small_k}={len(hits_small)}, prefix={len(prefix)}",
+        }
+
+    for idx, ((c_s, s_s), (c_l, s_l)) in enumerate(zip(hits_small, prefix)):
+        if id(c_s) != id(c_l):
+            return {
+                "consistent": False,
+                "reason": f"Identity mismatch at rank {idx + 1}: {c_s.chunk_id} != {c_l.chunk_id}",
+            }
+        if not math.isclose(float(s_s), float(s_l), rel_tol=0.0, abs_tol=tol):
+            return {
+                "consistent": False,
+                "reason": f"Score mismatch at rank {idx + 1}: {s_s} != {s_l}",
+            }
+
+    return {"consistent": True, "reason": None}
+
+
+def _collect_git_metadata() -> Dict[str, Any]:
+    def _run_git(args: List[str]) -> Optional[str]:
+        try:
+            res = subprocess.run(
+                ["git", *args],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return res.stdout.strip() if res.returncode == 0 else None
+        except Exception:
+            return None
+
+    sha = _run_git(["rev-parse", "HEAD"])
+    branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    status_raw = _run_git(["status", "--short"])
+    status_lines = [line for line in (status_raw or "").splitlines() if line.strip()]
+    return {
+        "commit_sha": sha,
+        "branch": branch,
+        "is_dirty": len(status_lines) > 0,
+        "status_short": status_lines,
+    }
+
+
+def _collect_runtime_metadata() -> Dict[str, Any]:
+    pkg_names = [
+        "pymupdf",
+        "numpy",
+        "rank-bm25",
+        "pydantic",
+        "google-genai",
+        "streamlit",
+    ]
+    versions: Dict[str, Optional[str]] = {}
+    for name in pkg_names:
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+
+    return {
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "packages": versions,
+    }
+
+
+def run_retrieval_evaluation(
+    *,
+    split: str = "dev",
+    dataset_path: Optional[Path] = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    top_k_values: Sequence[int] = (6, 10),
+    anchor_match_mode: str = "all",
+    max_chunk_chars: int = 1800,
+    overlap_chars: int = 150,
+    include_ungated_diagnostics: bool = False,
+) -> Dict[str, Any]:
+    """
+    Runs end-to-end verification, corpus parsing/indexing, gated retrieval timing,
+    metric aggregation, prefix consistency check, and optional ungated diagnostics.
+    """
+    k_values = tuple(sorted({int(k) for k in top_k_values}))
+    if not k_values or any(k <= 0 for k in k_values):
+        raise ValueError(f"top_k values must be positive integers; got {top_k_values}")
+
+    ds_path = dataset_path or DEFAULT_DATASET_PATHS.get(split)
+    if ds_path is None:
+        raise ValueError(f"Unsupported split '{split}' without --dataset path")
+
+    _, verified_docs, verify_ms = verify_and_load_corpus_manifest(manifest_path, split)
+    dataset, dataset_sha = load_and_validate_dataset(ds_path, split, verified_docs)
+    questions = dataset["questions"]
+
+    _, sidecar_by_id, retriever, corpus_info = build_corpus_index(
+        verified_docs,
+        max_chunk_chars=max_chunk_chars,
+        overlap_chars=overlap_chars,
+    )
+
+    parser_ceiling = compute_parser_evidence_ceiling(questions, sidecar_by_id)
+
+    # 1. Production gated retrieval pass: ONLY measure pure retriever.retrieve() latency
+    latencies_by_k: Dict[int, List[float]] = {k: [] for k in k_values}
+    raw_hits_by_qid: Dict[str, Dict[int, List[Tuple[ParsedChunk, float]]]] = {}
+
+    for q in questions:
+        qid = q["question_id"]
+        raw_hits_by_qid[qid] = {}
+        for k in k_values:
+            t0 = time.perf_counter()
+            hits_k = retriever.retrieve(q["question"], top_k=k)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            latencies_by_k[k].append(elapsed_ms)
+            raw_hits_by_qid[qid][k] = hits_k
+
+    # 2. Evaluation matching, contamination, and prefix consistency (excluded from query latency)
+    t_eval_start = time.perf_counter()
+    per_question_records: List[Dict[str, Any]] = []
+    prefix_mismatches: List[Dict[str, Any]] = []
+    has_6_and_10 = (6 in k_values) and (10 in k_values)
+
+    for idx, q in enumerate(questions):
+        qid = q["question_id"]
+        rec = evaluate_hits_for_question(
+            q,
+            raw_hits_by_qid[qid],
+            sidecar_by_id,
+            anchor_match_mode=anchor_match_mode,
+            k_values=k_values,
+        )
+        for k in k_values:
+            rec["by_k"][k]["query_latency_ms"] = latencies_by_k[k][idx]
+
+        if has_6_and_10:
+            chk = check_topk_prefix_consistency(
+                raw_hits_by_qid[qid][6], raw_hits_by_qid[qid][10], small_k=6
+            )
+            rec["top6_equals_top10_prefix"] = chk["consistent"]
+            if not chk["consistent"]:
+                prefix_mismatches.append({"question_id": qid, "reason": chk["reason"]})
+
+        per_question_records.append(rec)
+
+    eval_matching_ms = (time.perf_counter() - t_eval_start) * 1000.0
+
+    # 3. Aggregate metrics & per-category breakdown
+    aggregate_by_k: Dict[str, Any] = {}
+    for k in k_values:
+        ans_block = _aggregate_answerable_block(per_question_records, k)
+        gate_contam = _aggregate_gate_and_contamination(per_question_records, k)
+
+        by_cat: Dict[str, Any] = {}
+        for cat in sorted({q["category"] for q in questions}):
+            cat_recs = [r for r in per_question_records if r["category"] == cat]
+            if cat == "unanswerable":
+                empty_n = sum(1 for r in cat_recs if r["by_k"][k]["empty_hits"])
+                by_cat[cat] = {
+                    "question_count": len(cat_recs),
+                    "empty_hit_count": empty_n,
+                    "empty_hit_rate": empty_n / len(cat_recs) if cat_recs else 0.0,
+                }
+            else:
+                by_cat[cat] = _aggregate_answerable_block(cat_recs, k)
+
+        aggregate_by_k[f"@{k}"] = {
+            **ans_block,
+            **gate_contam,
+            "by_category": by_cat,
+        }
+
+    # 4. Optional diagnostic ungated retrieval pass (completely separated from baseline)
+    ungated_diagnostics: Optional[Dict[str, Any]] = None
+    ungated_elapsed_ms: Optional[float] = None
+    if include_ungated_diagnostics:
+        t_ung = time.perf_counter()
+        max_k = max(k_values)
+        cohort_scores: Dict[str, List[float]] = {
+            "answerable": [],
+            "on_topic_near_miss": [],
+            "off_topic": [],
+        }
+        cohort_topk: Dict[str, List[float]] = {
+            "answerable": [],
+            "on_topic_near_miss": [],
+            "off_topic": [],
+        }
+        for q in questions:
+            hits_u = retriever.retrieve(
+                q["question"], top_k=max_k, min_overlap=0, min_tfidf=0.0
+            )
+            cohort_key = (
+                "answerable" if q["answerable"] else str(q["unanswerable_type"])
+            )
+            if hits_u:
+                cohort_scores[cohort_key].append(float(hits_u[0][1]))
+                cohort_topk[cohort_key].extend(float(s) for _, s in hits_u)
+        ungated_elapsed_ms = (time.perf_counter() - t_ung) * 1000.0
+        ungated_diagnostics = {
+            "max_k": max_k,
+            "note": (
+                "Diagnostic ungated calls (min_overlap=0, min_tfidf=0.0) are NOT "
+                "baseline retrieval metrics. Note that HybridChunkRetriever still assigns "
+                "up to 0.10 RRF positional tie-break weight even when raw BM25 and TF-IDF are zero."
+            ),
+            "timing_ms": ungated_elapsed_ms,
+            "cohorts": {
+                cname: {
+                    "top1_scores": _score_summary(cohort_scores[cname]),
+                    "topk_scores": _score_summary(cohort_topk[cname]),
+                }
+                for cname in ("answerable", "on_topic_near_miss", "off_topic")
+            },
+        }
+
+    return {
+        "schema_version": "1.0",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "git": _collect_git_metadata(),
+        "runtime_env": _collect_runtime_metadata(),
+        "dataset": {
+            "path": str(ds_path),
+            "dataset_version": dataset["dataset_version"],
+            "split": dataset["split"],
+            "sha256": dataset_sha,
+            "question_count": len(questions),
+        },
+        "corpus_hashes": {
+            doc_id: {
+                "path": info["path"],
+                "sha256": info["verified_sha256"],
+                "pages": info["verified_pages"],
+                "verified": info["verified"],
+                "chunks": corpus_info["chunks_per_doc"][doc_id],
+            }
+            for doc_id, info in verified_docs.items()
+        },
+        "retrieval_config": {
+            "retriever_class": "HybridChunkRetriever",
+            "parser_function": "parse_pdf_to_chunks",
+            "max_chunk_chars": max_chunk_chars,
+            "overlap_chars": overlap_chars,
+            "bm25": "BM25Okapi",
+            "tfidf": "l2_normalized_smoothed_idf",
+            "stop_words_count": len(_STOP_WORDS),
+            "weights": {
+                "bm25_norm": 0.45,
+                "tfidf_norm": 0.45,
+                "rrf_norm": 0.10,
+                "tfidf_raw_bonus": 0.25,
+            },
+            "rrf_k": 60,
+            "min_overlap": 1,
+            "min_tfidf": 0.04,
+            "top_k_values": list(k_values),
+            "anchor_match_mode": anchor_match_mode,
+        },
+        "parser_evidence_ceiling": parser_ceiling,
+        "timing_ms": {
+            "corpus_verify_ms": verify_ms,
+            "pdf_parse_total_ms": corpus_info["pdf_parse_total_ms"],
+            "pdf_parse_per_doc_ms": corpus_info["pdf_parse_per_doc_ms"],
+            "index_build_ms": corpus_info["index_build_ms"],
+            "evaluation_matching_ms": eval_matching_ms,
+            "query_latency_ms": {
+                f"@{k}": _latency_summary(latencies_by_k[k]) for k in k_values
+            },
+            "ungated_diagnostics_ms": ungated_elapsed_ms,
+        },
+        "invariants": {
+            "checked_top6_vs_top10_prefix": has_6_and_10,
+            "top6_equals_top10_prefix_all": (
+                len(prefix_mismatches) == 0 if has_6_and_10 else None
+            ),
+            "mismatched_queries": prefix_mismatches,
+        },
+        "aggregate_metrics": aggregate_by_k,
+        "ungated_diagnostics": ungated_diagnostics,
+        "per_question": per_question_records,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Artifact Persistence & Console Formatting
+# ---------------------------------------------------------------------------
+
+
+def _default_external_artifact_dir() -> Path:
+    cache_dir = Path.home() / ".cache" / "papertrail-ai" / "eval_runs"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return cache_dir
+    except OSError:
+        tmp_dir = Path(tempfile.gettempdir()) / "papertrail_eval_runs"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        return tmp_dir
+
+
+def save_report_json(
+    report: Dict[str, Any],
+    output_path: Optional[Path] = None,
+) -> Path:
+    """
+    Writes `report` cleanly to disk without silently overwriting any existing file.
+    Raises `FileExistsError` if an explicit `output_path` already exists.
+    """
+    if output_path is not None:
+        resolved = output_path.expanduser().resolve()
+        if resolved.exists():
+            raise FileExistsError(
+                f"Refusing to silently overwrite existing artifact: {resolved}"
+            )
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        target = resolved
+    else:
+        out_dir = _default_external_artifact_dir()
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        sha = (report["git"].get("commit_sha") or "nogit")[:7]
+        split = report["dataset"]["split"]
+        candidate = out_dir / f"{split}_{ts}_{sha}.json"
+        counter = 1
+        while candidate.exists():
+            candidate = out_dir / f"{split}_{ts}_{sha}_{counter}.json"
+            counter += 1
+        target = candidate
+
+    target.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return target
+
+
+def _fmt(val: Optional[float], digits: int = 3) -> str:
+    return f"{val:.{digits}f}" if val is not None else "n/a"
+
+
+def format_console_report(report: Dict[str, Any]) -> str:
+    """Renders a concise, readable terminal report from an evaluation payload."""
+    lines: List[str] = []
+    ds = report["dataset"]
+    lines.append(
+        f"PaperTrail AI Retrieval Benchmark | split={ds['split']} | "
+        f"version={ds['dataset_version']} | questions={ds['question_count']}"
+    )
+    lines.append(f"Dataset SHA-256: {ds['sha256'][:16]}...")
+    for doc_id, info in report["corpus_hashes"].items():
+        lines.append(
+            f"Corpus [{doc_id}]: pages={info['pages']}, chunks={info['chunks']}, "
+            f"sha256={info['sha256'][:16]}..., verified={info['verified']}"
+        )
+
+    ceil = report["parser_evidence_ceiling"]
+    lines.append("\n--- Parser Evidence Coverage Ceiling (Pre-Ranking) ---")
+    lines.append(
+        f"Required evidence available: {ceil['required_evidence_available']}/"
+        f"{ceil['required_evidence_total']} ({_fmt(ceil['required_evidence_availability_rate'])})"
+    )
+    lines.append(
+        f"Required fact groups available: {ceil['required_fact_groups_available']}/"
+        f"{ceil['required_fact_groups_total']} ({_fmt(ceil['required_fact_group_availability_rate'])})"
+    )
+    lines.append(
+        f"Questions 100% available: {ceil['questions_completely_available']}/"
+        f"{ceil['answerable_questions']} ({_fmt(ceil['question_complete_availability_rate'])})"
+    )
+
+    lines.append("\n--- Answerable Retrieval Metrics ---")
+    for k_key, blk in report["aggregate_metrics"].items():
+        lines.append(
+            f"[{k_key}] PageRecall={_fmt(blk.get('page_recall_macro'))} | "
+            f"StrictAnchorRecall={_fmt(blk.get('strict_evidence_anchor_recall_macro'))} | "
+            f"AnyAnchorRecall={_fmt(blk.get('any_anchor_recall_macro'))} | "
+            f"ReqFGCov={_fmt(blk.get('required_fact_group_coverage_macro'))} | "
+            f"CompleteEv={_fmt(blk.get('complete_evidence_coverage_rate'))} | "
+            f"PageMRR={_fmt(blk.get('page_mrr'))} | StrictEvMRR={_fmt(blk.get('strict_evidence_mrr'))}"
+        )
+        if blk.get("multi_paper_question_count"):
+            lines.append(
+                f"  Multi-paper ({blk['multi_paper_question_count']} Qs): "
+                f"BothDocsAnyPage={_fmt(blk.get('multi_paper_both_docs_any_req_page_rate'))} | "
+                f"BothDocsComplete={_fmt(blk.get('multi_paper_complete_evidence_rate'))}"
+            )
+
+        lines.append("  Retrieval-Gate Metrics by Cohort:")
+        for cname, stats in blk["retrieval_gate_by_cohort"].items():
+            if stats["question_count"] == 0:
+                continue
+            top1_med = stats["gated_top1_scores"]["median"]
+            top1_str = f"{top1_med:.3f}" if top1_med is not None else "n/a"
+            lines.append(
+                f"    {cname} (n={stats['question_count']}): "
+                f"EmptyHitRate={stats['empty_hit_rate']:.3f}, "
+                f"MeanHits={stats['mean_returned_hits']:.2f}, "
+                f"Top1ScoreMedian={top1_str}"
+            )
+
+        contam = blk["contamination"]["all_queries"]
+        lines.append(
+            f"  Contamination (all Qs): ParserRefsRate={contam['parser_tagged_references_rate']:.3f} "
+            f"({contam['parser_tagged_references_hits']}/{contam['total_returned_chunks']}), "
+            f"HeuristicBibRate={contam['heuristic_bibliography_rate']:.3f}"
+        )
+
+    inv = report["invariants"]
+    lines.append("\n--- Runtime & Consistency ---")
+    t = report["timing_ms"]
+    lines.append(
+        f"Verify={t['corpus_verify_ms']:.1f}ms | Parse={t['pdf_parse_total_ms']:.1f}ms | "
+        f"Index={t['index_build_ms']:.1f}ms | EvalMatch={t['evaluation_matching_ms']:.1f}ms"
+    )
+    for k_key, lstats in t["query_latency_ms"].items():
+        lines.append(
+            f"Query latency {k_key}: median={lstats['median']:.2f}ms, "
+            f"p95={lstats['p95']:.2f}ms, max={lstats['max']:.2f}ms"
+        )
+    if inv["checked_top6_vs_top10_prefix"]:
+        lines.append(f"Top-6 == Top-10[:6] prefix consistent: {inv['top6_equals_top10_prefix_all']}")
+
+    return "\n".join(lines)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="PaperTrail AI Retrieval Evaluator")
+    parser.add_argument(
+        "--split",
+        choices=("dev", "test"),
+        default="dev",
+        help="Benchmark split to evaluate (default: dev)",
+    )
+    parser.add_argument("--dataset", type=Path, default=None, help="Override dataset JSON path")
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=DEFAULT_MANIFEST_PATH,
+        help="Corpus manifest JSON path",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        nargs="+",
+        default=[6, 10],
+        help="Retrieval cutoffs k to evaluate (default: 6 10)",
+    )
+    parser.add_argument(
+        "--anchor-match-mode",
+        choices=("all", "any"),
+        default="all",
+        help="Primary anchor rule for fact-group/complete coverage (default: all)",
+    )
+    parser.add_argument("--max-chunk-chars", type=int, default=1800)
+    parser.add_argument("--overlap-chars", type=int, default=150)
+    parser.add_argument(
+        "--include-ungated-diagnostics",
+        action="store_true",
+        help="Also collect optional ungated score diagnostics separately from baseline metrics",
+    )
+    parser.add_argument(
+        "--save-json",
+        action="store_true",
+        help="Write structured JSON artifact to external cache directory (~/.cache/papertrail-ai/eval_runs)",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write structured JSON artifact to explicit file path (fails if file already exists)",
+    )
+    parser.add_argument(
+        "--unit-tests",
+        action="store_true",
+        help="Run deterministic synthetic unit test suite instead of corpus evaluation",
+    )
+    args = parser.parse_args(argv)
+
+    if args.unit_tests:
+        import unittest
+
+        suite = unittest.defaultTestLoader.discover(
+            start_dir=str(Path(__file__).resolve().parent),
+            pattern="test_retrieval_benchmark.py",
+        )
+        runner = unittest.TextTestRunner(verbosity=2)
+        result = runner.run(suite)
+        return 0 if result.wasSuccessful() else 1
+
+    report = run_retrieval_evaluation(
+        split=args.split,
+        dataset_path=args.dataset,
+        manifest_path=args.manifest,
+        top_k_values=args.top_k,
+        anchor_match_mode=args.anchor_match_mode,
+        max_chunk_chars=args.max_chunk_chars,
+        overlap_chars=args.overlap_chars,
+        include_ungated_diagnostics=args.include_ungated_diagnostics,
+    )
+    print(format_console_report(report))
+
+    if args.save_json or args.output is not None:
+        out_path = save_report_json(report, output_path=args.output)
+        print(f"\nSaved JSON report to: {out_path}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
