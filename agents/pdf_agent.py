@@ -187,6 +187,108 @@ class PDFAnalysisAgent(BaseAgent):
     # Deterministic fallbacks (chunk-based and raw-text)
     # ------------------------------------------------------------------
 
+    _APPENDIX_PROOF_RE = re.compile(
+        r"\b(?:proof|proofs|lemma|theorem|corollary|proposition|notation|preliminaries|"
+        r"universal\s+approximat\w*|turing\s+complete\w*)\b",
+        re.IGNORECASE,
+    )
+    _APPENDIX_LIMITATIONS_RE = re.compile(
+        r"\b(?:limitation\w*|broader\s+impact\w*|ethical\s+consideration\w*|negative\s+societal)\b",
+        re.IGNORECASE,
+    )
+    _APPENDIX_METHODOLOGY_RE = re.compile(
+        r"\b(?:implementation\s+detail\w*|hyperparameter\w*|training\s+detail\w*|architecture\s+detail\w*|"
+        r"experimental\s+setup|setup|dataset\w*|pre-?training\s+detail\w*|optimization|hardware|compute)\b",
+        re.IGNORECASE,
+    )
+    _APPENDIX_RESULTS_RE = re.compile(
+        r"\b(?:result\w*|experiment\w*|ablation\w*|evaluation|benchmark\w*|classification|"
+        r"summarization|question\s+answering|leaderboard|additional\s+experiment\w*|further\s+analysis|"
+        r"error\s+analysis|empirical)\b",
+        re.IGNORECASE,
+    )
+    _APPENDIX_EMPIRICAL_CUE_RE = re.compile(
+        r"(?:\d+(?:\.\d+)?\s*%|\b(?:accuracy|f1|rouge(?:-[12l])?|bleu|bpc|ppl|perplexity|exact\s+match|"
+        r"auc|rmse|latency|throughput|memory|speedup|hyperparameter|learning\s+rate|batch\s+size|"
+        r"epochs?|steps?|tpu|gpu|v100|table\s+\d+)\b)",
+        re.IGNORECASE,
+    )
+    _APPENDIX_PROOF_BODY_RE = re.compile(
+        r"(?:^|\b)(?:proof\.|lemma\s+\d+|theorem\s+\d+|corollary\s+\d+|proposition\s+\d+|q\.e\.d\.)\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _extract_appendix_subheading(chunk_text: str) -> str:
+        match = re.match(r"^\s*##\s+([^\n]+)", chunk_text)
+        return match.group(1).strip() if match else ""
+
+    def _classify_appendix_bucket(self, subheading: str, body: str, is_table: bool) -> Optional[str]:
+        """Classify an Appendix chunk into a downstream summary bucket while filtering out pure proofs."""
+        if not body:
+            return None
+
+        if subheading and self._APPENDIX_LIMITATIONS_RE.search(subheading):
+            return "Limitations"
+
+        is_proof_heading = bool(subheading and self._APPENDIX_PROOF_RE.search(subheading))
+        has_empirical_cue = bool(self._APPENDIX_EMPIRICAL_CUE_RE.search(body))
+
+        if is_proof_heading and not is_table:
+            return None
+        if not subheading and self._APPENDIX_PROOF_BODY_RE.search(body) and not is_table and not has_empirical_cue:
+            return None
+
+        if is_table:
+            if subheading and self._APPENDIX_METHODOLOGY_RE.search(subheading) and not self._APPENDIX_RESULTS_RE.search(subheading):
+                return "Methodology"
+            if is_proof_heading and not has_empirical_cue:
+                return None
+            if has_empirical_cue or (subheading and self._APPENDIX_RESULTS_RE.search(subheading)):
+                return "Results & Findings"
+            return None
+
+        if subheading and self._APPENDIX_RESULTS_RE.search(subheading):
+            if has_empirical_cue or self._RESULT_VERBS.search(body):
+                return "Results & Findings"
+        if subheading and self._APPENDIX_METHODOLOGY_RE.search(subheading):
+            return "Methodology"
+        if has_empirical_cue and self._RESULT_VERBS.search(body):
+            return "Results & Findings"
+        if has_empirical_cue and re.search(
+            r"\b(?:hyperparameter|learning\s+rate|batch\s+size|optimizer|adam|warmup|epoch|steps?|gpu|tpu|hardware|train(?:ed|ing)?)\b",
+            body,
+            re.IGNORECASE,
+        ):
+            return "Methodology"
+        return None
+
+    def _build_claim_item(self, sent: str, topic_or_task: str, section: str, page_number: int) -> ClaimItem:
+        pos = bool(self._POSITIVE_SIGNALS.search(sent))
+        neg = bool(self._NEGATIVE_SIGNALS.search(sent))
+        if pos and not neg:
+            polarity = "positive"
+        elif neg and not pos:
+            polarity = "negative"
+        elif pos and neg:
+            polarity = "mixed"
+        else:
+            polarity = "neutral"
+
+        metric_match = re.search(
+            r"(\d+(?:\.\d+)?\s*%|\b(?:accuracy|f1|bleu|rouge(?:-[12l])?|bpc|auc|rmse|latency|memory|loss|p\s*[<=>]\s*0\.\d+)\b)",
+            sent,
+            re.IGNORECASE,
+        )
+        return ClaimItem(
+            claim_text=sent[:400],
+            topic_or_task=topic_or_task,
+            metric_or_outcome=metric_match.group(0) if metric_match else "",
+            polarity=polarity,
+            section=section,
+            page_number=page_number,
+        )
+
     def _extract_claims_from_chunks(self, chunks: List[ParsedChunk]) -> List[ClaimItem]:
         claims: List[ClaimItem] = []
         seen = set()
@@ -205,35 +307,94 @@ class PDFAnalysisAgent(BaseAgent):
                 if norm in seen:
                     continue
                 seen.add(norm)
-
-                pos = bool(self._POSITIVE_SIGNALS.search(sent))
-                neg = bool(self._NEGATIVE_SIGNALS.search(sent))
-                if pos and not neg:
-                    polarity = "positive"
-                elif neg and not pos:
-                    polarity = "negative"
-                elif pos and neg:
-                    polarity = "mixed"
-                else:
-                    polarity = "neutral"
-
-                metric_match = re.search(
-                    r'(\d+(?:\.\d+)?\s*%|\b(?:accuracy|f1|bleu|rouge|auc|rmse|latency|memory|loss|p\s*[<=>]\s*0\.\d+)\b)',
-                    sent,
-                    re.IGNORECASE,
-                )
                 claims.append(
-                    ClaimItem(
-                        claim_text=sent[:400],
+                    self._build_claim_item(
+                        sent=sent,
                         topic_or_task=chunk.section,
-                        metric_or_outcome=metric_match.group(0) if metric_match else "",
-                        polarity=polarity,
                         section=chunk.section,
                         page_number=chunk.page_number,
                     )
                 )
                 if len(claims) >= 15:
                     return claims
+
+        active_appendix_sub = ""
+        for chunk in chunks:
+            if chunk.section != "Appendix":
+                active_appendix_sub = ""
+                continue
+            sub = self._extract_appendix_subheading(chunk.text)
+            if sub:
+                active_appendix_sub = sub
+            body_text = re.sub(r'(?m)^##\s+.*$', '', chunk.text).strip()
+            bucket = self._classify_appendix_bucket(active_appendix_sub, body_text, bool(chunk.is_table))
+            if bucket is None:
+                continue
+
+            topic = active_appendix_sub or "Appendix"
+            added_from_chunk = False
+            sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])', body_text)
+            for sent in sentences:
+                sent = re.sub(r'\s+', ' ', sent).strip()
+                if len(sent) < 25 or not self._RESULT_VERBS.search(sent):
+                    continue
+                has_cue = bool(self._APPENDIX_EMPIRICAL_CUE_RE.search(sent))
+                has_polarity = bool(self._POSITIVE_SIGNALS.search(sent) or self._NEGATIVE_SIGNALS.search(sent))
+                if bucket == "Methodology" and not (has_cue and has_polarity):
+                    continue
+                if bucket == "Results & Findings" and not (has_cue or has_polarity):
+                    continue
+                norm = sent.lower()
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                claims.append(
+                    self._build_claim_item(
+                        sent=sent,
+                        topic_or_task=topic,
+                        section="Appendix",
+                        page_number=chunk.page_number,
+                    )
+                )
+                added_from_chunk = True
+                if len(claims) >= 15:
+                    return claims
+
+            if chunk.is_table and bucket == "Results & Findings" and not added_from_chunk:
+                table_lines = [
+                    line.strip()
+                    for line in body_text.splitlines()
+                    if line.strip().startswith("|")
+                    and not re.match(r"^\|\s*[-:]+\s*(?:\|\s*[-:]+\s*)*\|?$", line.strip())
+                ]
+                if len(table_lines) >= 2:
+                    header_cells = [c.strip() for c in table_lines[0].strip("|").split("|") if c.strip()]
+                    for row_line in table_lines[1:]:
+                        if not re.search(r"\d", row_line):
+                            continue
+                        row_cells = [c.strip() for c in row_line.strip("|").split("|") if c.strip()]
+                        if not row_cells:
+                            continue
+                        pairs = [
+                            f"{h}: {v}" if h else v
+                            for h, v in zip(header_cells, row_cells)
+                            if v
+                        ]
+                        summary_sent = f"{topic} — " + "; ".join(pairs[:6])
+                        norm = summary_sent.lower()
+                        if norm in seen or len(summary_sent) < 20:
+                            continue
+                        seen.add(norm)
+                        claims.append(
+                            self._build_claim_item(
+                                sent=summary_sent,
+                                topic_or_task=topic,
+                                section="Appendix",
+                                page_number=chunk.page_number,
+                            )
+                        )
+                        if len(claims) >= 15:
+                            return claims
         return claims
 
     def _fallback_from_chunks(self, parsed_doc: ParsedDocument) -> PaperProfile:
@@ -246,7 +407,20 @@ class PDFAnalysisAgent(BaseAgent):
             "Limitations": [],
             "Conclusion": [],
         }
+        active_appendix_sub = ""
         for chunk in parsed_doc.chunks:
+            if chunk.section == "Appendix":
+                sub = self._extract_appendix_subheading(chunk.text)
+                if sub:
+                    active_appendix_sub = sub
+                body = re.sub(r'^##\s+[^\n]+\n*', '', chunk.text).strip()
+                bucket = self._classify_appendix_bucket(active_appendix_sub, body, bool(chunk.is_table))
+                if bucket in grouped and body:
+                    prefix = f"[Appendix — {active_appendix_sub}, p.{chunk.page_number}] " if active_appendix_sub else f"[Appendix, p.{chunk.page_number}] "
+                    grouped[bucket].append(f"{prefix}{body}")
+                continue
+
+            active_appendix_sub = ""
             if chunk.section in grouped:
                 # Strip synthetic heading prefix lines for cleaner summaries
                 body = re.sub(r'^##\s+[^\n]+\n*', '', chunk.text).strip()

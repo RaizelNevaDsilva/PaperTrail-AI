@@ -19,22 +19,24 @@ ROOT_DIR = EVAL_DIR.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from agents.research_query_skill import HybridChunkRetriever
+from agents.research_query_skill import HybridChunkRetriever, ResearchQuerySkill
 from eval.retrieval_benchmark import (
     ChunkMeta,
     CorpusVerificationError,
     _aggregate_answerable_block,
     _aggregate_gate_and_contamination,
     anchor_matches_text,
+    build_corpus_index,
     check_topk_prefix_consistency,
     compute_parser_evidence_ceiling,
     evaluate_hits_for_question,
     normalize_for_eval,
     resolve_hit_meta,
+    run_retrieval_evaluation,
     save_report_json,
     verify_and_load_corpus_manifest,
 )
-from utils.pdf_parser import ParsedChunk
+from utils.pdf_parser import ParsedChunk, ParsedDocument
 
 
 def _make_ev(
@@ -381,6 +383,222 @@ class TestVerificationAndArtifacts(unittest.TestCase):
             self.assertTrue(saved.exists())
             with self.assertRaises(FileExistsError):
                 save_report_json(payload, output_path=out_file)
+
+
+class TestCentralizedReferencesFiltering(unittest.TestCase):
+    def _sample_chunks(self):
+        return [
+            ParsedChunk(
+                chunk_id="docA_p2_c1",
+                paper_title="Paper A",
+                section="Methodology",
+                page_number=2,
+                text="## Architecture\nSliding window attention reduces quadratic memory complexity.",
+            ),
+            ParsedChunk(
+                chunk_id="docA_p5_c1",
+                paper_title="Paper A",
+                section="Results & Findings",
+                page_number=5,
+                is_table=True,
+                text="## Table 1\n| Model | Accuracy |\n| Sparse | 91.4 |",
+            ),
+            ParsedChunk(
+                chunk_id="docA_p11_c1",
+                paper_title="Paper A",
+                section="References",
+                page_number=11,
+                text="[1] Zaphod et al., Hyperbolic Quasar Transformer Calibration, 2020.",
+            ),
+            ParsedChunk(
+                chunk_id="docA_p13_c1",
+                paper_title="Paper A",
+                section="Appendix",
+                page_number=13,
+                text="## D Implementation Details\nAppendix hyperparameter ablation achieved 92.1% F1.",
+            ),
+        ]
+
+    def test_references_excluded_by_default_and_retained_when_disabled(self):
+        chunks = self._sample_chunks()
+        original_snapshot = [(id(c), c.chunk_id, c.section, c.text) for c in chunks]
+
+        default_ret = HybridChunkRetriever(chunks)
+        self.assertTrue(default_ret.exclude_references)
+        self.assertEqual(default_ret.total_parsed_chunks, 4)
+        self.assertEqual(default_ret.indexed_chunks, 3)
+        self.assertEqual(default_ret.excluded_references_chunks, 1)
+        self.assertNotIn("References", {c.section for c in default_ret.chunks})
+        self.assertIn("Appendix", {c.section for c in default_ret.chunks})
+        self.assertTrue(any(c.is_table for c in default_ret.chunks))
+
+        # Query matching only References chunk produces zero hits by default
+        hits_default = default_ret.retrieve("Hyperbolic Quasar Transformer Calibration", top_k=6)
+        self.assertEqual(hits_default, [])
+
+        # Appendix & table chunks remain retrievable
+        hits_appendix = default_ret.retrieve("Appendix hyperparameter ablation F1", top_k=6)
+        self.assertTrue(any(h[0].chunk_id == "docA_p13_c1" for h in hits_appendix))
+        hits_table = default_ret.retrieve("Sparse Model Accuracy 91.4", top_k=6)
+        self.assertTrue(any(h[0].chunk_id == "docA_p5_c1" for h in hits_table))
+
+        # exclude_references=False retains References for controlled ablation
+        unfiltered_ret = HybridChunkRetriever(chunks, exclude_references=False)
+        self.assertFalse(unfiltered_ret.exclude_references)
+        self.assertEqual(unfiltered_ret.total_parsed_chunks, 4)
+        self.assertEqual(unfiltered_ret.indexed_chunks, 4)
+        self.assertEqual(unfiltered_ret.excluded_references_chunks, 0)
+        hits_unfiltered = unfiltered_ret.retrieve("Hyperbolic Quasar Transformer Calibration", top_k=6)
+        self.assertTrue(hits_unfiltered)
+        self.assertEqual(hits_unfiltered[0][0].section, "References")
+
+        # Input chunks collection is never mutated and object identities are preserved
+        self.assertEqual([(id(c), c.chunk_id, c.section, c.text) for c in chunks], original_snapshot)
+        self.assertIs(hits_appendix[0][0], chunks[3])
+
+    def test_references_only_corpus_safe_empty_retrieval(self):
+        refs_only = [
+            ParsedChunk(
+                chunk_id="ref_p10_c1",
+                paper_title="Paper R",
+                section="References",
+                page_number=10,
+                text="[1] Smith et al. Attention paper.",
+            )
+        ]
+        retriever = HybridChunkRetriever(refs_only)
+        self.assertEqual(retriever.total_parsed_chunks, 1)
+        self.assertEqual(retriever.indexed_chunks, 0)
+        self.assertEqual(retriever.excluded_references_chunks, 1)
+        self.assertEqual(retriever.retrieve("Attention paper", top_k=6), [])
+
+    def test_production_skill_and_evaluator_filtering_parity(self):
+        chunks = self._sample_chunks()
+        skill = ResearchQuerySkill()
+        skill.client = None
+        ans = skill.answer_question_structured(
+            "What happened in Hyperbolic Quasar Transformer Calibration?",
+            paper_analyses=[],
+            chunks=chunks,
+            top_k=6,
+        )
+        # Since References is filtered out by default inside HybridChunkRetriever,
+        # ResearchQuerySkill must abstain rather than citing References.
+        self.assertTrue(ans.abstained)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf_path = root / "docA.pdf"
+            doc = pymupdf.open()
+            for i in range(13):
+                p = doc.new_page()
+                p.insert_text((72, 72), f"Dummy page {i + 1}")
+            doc.save(str(pdf_path))
+            doc.close()
+
+            sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "documents": [
+                            {
+                                "document_id": "docA",
+                                "split": "dev",
+                                "path": str(pdf_path),
+                                "pages": 13,
+                                "sha256": sha,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dataset_path = root / "dataset.json"
+            dataset_path.write_text(
+                json.dumps(
+                    {
+                        "dataset_version": "test-v1",
+                        "split": "dev",
+                        "corpus_manifest": str(manifest_path),
+                        "questions": [
+                            {
+                                "question_id": "q_ref",
+                                "question": "What happened in Hyperbolic Quasar Transformer Calibration?",
+                                "category": "direct_factual",
+                                "answerable": True,
+                                "unanswerable_type": None,
+                                "expected_answer": "Reported on p.11.",
+                                "gold_evidence": [
+                                    _make_ev("ev_ref", "fg_ref", "docA", 11, ["Hyperbolic Quasar"])
+                                ],
+                                "absence_verification": None,
+                                "annotation_notes": [],
+                            },
+                            {
+                                "question_id": "q_app",
+                                "question": "What F1 did the appendix ablation achieve?",
+                                "category": "direct_factual",
+                                "answerable": True,
+                                "unanswerable_type": None,
+                                "expected_answer": "92.1% F1.",
+                                "gold_evidence": [
+                                    _make_ev("ev_app", "fg_app", "docA", 13, ["92.1% F1"])
+                                ],
+                                "absence_verification": None,
+                                "annotation_notes": [],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            synthetic_doc = ParsedDocument(
+                paper_title="Paper A",
+                page_count=13,
+                chunks=chunks,
+            )
+
+            from unittest import mock
+
+            with mock.patch("eval.retrieval_benchmark.parse_pdf_to_chunks", return_value=synthetic_doc):
+                report = run_retrieval_evaluation(
+                    split="dev",
+                    dataset_path=dataset_path,
+                    manifest_path=manifest_path,
+                    top_k_values=(6,),
+                )
+
+            rcfg = report["retrieval_config"]
+            self.assertTrue(rcfg["exclude_references"])
+            self.assertEqual(rcfg["total_parsed_chunks"], 4)
+            self.assertEqual(rcfg["indexed_chunks"], 3)
+            self.assertEqual(rcfg["excluded_references_chunks"], 1)
+            self.assertEqual(report["corpus_hashes"]["docA"]["chunks"], 4)
+            self.assertEqual(report["corpus_hashes"]["docA"]["indexed_chunks"], 3)
+            self.assertEqual(report["corpus_hashes"]["docA"]["excluded_references_chunks"], 1)
+
+            # Parser availability has both ev_ref and ev_app; filtered ceiling flags ev_ref removed
+            self.assertEqual(report["parser_evidence_ceiling"]["required_evidence_available"], 2)
+            self.assertEqual(report["filtered_corpus_evidence_ceiling"]["required_evidence_available"], 1)
+            self.assertEqual(len(report["removed_by_filter_evidence"]), 1)
+            self.assertEqual(report["removed_by_filter_evidence"][0]["evidence_id"], "ev_ref")
+
+            # Verify sidecar identity resolution works on returned hits
+            _, verified, _ = verify_and_load_corpus_manifest(manifest_path, "dev")
+            all_chunks, sidecar, ret, _ = build_corpus_index(
+                verified,
+                parser_fn=lambda *a, **kw: synthetic_doc,
+                exclude_references=True,
+            )
+            self.assertEqual(len(all_chunks), 4)
+            self.assertEqual(len(ret.chunks), 3)
+            hits = ret.retrieve("appendix ablation F1", top_k=6)
+            meta = resolve_hit_meta(hits[0][0], sidecar)
+            self.assertEqual(meta.document_id, "docA")
+            self.assertEqual(meta.pdf_page, 13)
+            self.assertEqual(meta.section, "Appendix")
 
 
 if __name__ == "__main__":

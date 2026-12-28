@@ -56,8 +56,26 @@ class HybridChunkRetriever:
     similarity over provenance-tagged ParsedChunk objects.
     """
 
-    def __init__(self, chunks: Sequence[ParsedChunk]):
-        self.chunks: List[ParsedChunk] = list(chunks)
+    def __init__(
+        self,
+        chunks: Sequence[ParsedChunk],
+        exclude_references: bool = True,
+    ):
+        self.exclude_references: bool = bool(exclude_references)
+        source_chunks: List[ParsedChunk] = list(chunks)
+        self.total_parsed_chunks: int = len(source_chunks)
+
+        if self.exclude_references:
+            self.chunks: List[ParsedChunk] = [
+                c for c in source_chunks if c.section != "References"
+            ]
+        else:
+            self.chunks = source_chunks
+
+        self.indexed_chunks: int = len(self.chunks)
+        self.excluded_references_chunks: int = (
+            self.total_parsed_chunks - self.indexed_chunks
+        )
         self._tokenized_docs: List[List[str]] = [_tokenize(c.text) for c in self.chunks]
         self._bm25: Optional[BM25Okapi] = None
         self._vocab: Dict[str, int] = {}

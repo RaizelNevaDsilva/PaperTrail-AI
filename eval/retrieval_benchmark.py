@@ -413,7 +413,8 @@ def build_corpus_index(
     verified_docs: Dict[str, Dict[str, Any]],
     max_chunk_chars: int = 1800,
     overlap_chars: int = 150,
-    parser_fn=parse_pdf_to_chunks,
+    parser_fn=None,
+    exclude_references: bool = True,
 ) -> Tuple[
     List[ParsedChunk],
     Dict[int, ChunkMeta],
@@ -424,6 +425,8 @@ def build_corpus_index(
     Parses corpus documents in manifest order, builds a collision-safe sidecar
     registry keyed by `id(chunk)`, and constructs one `HybridChunkRetriever`.
     """
+    if parser_fn is None:
+        parser_fn = parse_pdf_to_chunks
     all_chunks: List[ParsedChunk] = []
     sidecar_by_id: Dict[int, ChunkMeta] = {}
     parse_per_doc_ms: Dict[str, float] = {}
@@ -456,8 +459,18 @@ def build_corpus_index(
     pdf_parse_total_ms = (time.perf_counter() - t_parse_start) * 1000.0
 
     t_idx = time.perf_counter()
-    retriever = HybridChunkRetriever(all_chunks)
+    retriever = HybridChunkRetriever(all_chunks, exclude_references=exclude_references)
     index_build_ms = (time.perf_counter() - t_idx) * 1000.0
+
+    eligible_chunk_ids = {id(chunk) for chunk in retriever.chunks}
+    indexed_counts_per_doc: Dict[str, int] = {doc_id: 0 for doc_id in verified_docs}
+    excluded_counts_per_doc: Dict[str, int] = {doc_id: 0 for doc_id in verified_docs}
+    for chunk in all_chunks:
+        meta = sidecar_by_id[id(chunk)]
+        if id(chunk) in eligible_chunk_ids:
+            indexed_counts_per_doc[meta.document_id] += 1
+        else:
+            excluded_counts_per_doc[meta.document_id] += 1
 
     timing_and_counts = {
         "pdf_parse_total_ms": pdf_parse_total_ms,
@@ -465,6 +478,12 @@ def build_corpus_index(
         "index_build_ms": index_build_ms,
         "total_chunks": len(all_chunks),
         "chunks_per_doc": chunk_counts_per_doc,
+        "exclude_references": bool(retriever.exclude_references),
+        "total_parsed_chunks": retriever.total_parsed_chunks,
+        "indexed_chunks": retriever.indexed_chunks,
+        "excluded_references_chunks": retriever.excluded_references_chunks,
+        "indexed_chunks_per_doc": indexed_counts_per_doc,
+        "excluded_chunks_per_doc": excluded_counts_per_doc,
     }
     return all_chunks, sidecar_by_id, retriever, timing_and_counts
 
@@ -1105,6 +1124,7 @@ def run_retrieval_evaluation(
     anchor_match_mode: str = "all",
     max_chunk_chars: int = 1800,
     overlap_chars: int = 150,
+    exclude_references: bool = True,
     include_ungated_diagnostics: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -1127,9 +1147,27 @@ def run_retrieval_evaluation(
         verified_docs,
         max_chunk_chars=max_chunk_chars,
         overlap_chars=overlap_chars,
+        exclude_references=exclude_references,
     )
 
     parser_ceiling = compute_parser_evidence_ceiling(questions, sidecar_by_id)
+    filtered_sidecar = {
+        id(chunk): sidecar_by_id[id(chunk)]
+        for chunk in retriever.chunks
+        if id(chunk) in sidecar_by_id
+    }
+    filtered_ceiling = compute_parser_evidence_ceiling(questions, filtered_sidecar)
+    parser_missing_ids = {
+        ev["evidence_id"]
+        for q_entry in parser_ceiling["missing_by_question"]
+        for ev in q_entry["missing_evidence"]
+    }
+    removed_by_filter_evidence = [
+        {"question_id": q_entry["question_id"], **ev}
+        for q_entry in filtered_ceiling["missing_by_question"]
+        for ev in q_entry["missing_evidence"]
+        if ev["evidence_id"] not in parser_missing_ids
+    ]
 
     # 1. Production gated retrieval pass: ONLY measure pure retriever.retrieve() latency
     latencies_by_k: Dict[int, List[float]] = {k: [] for k in k_values}
@@ -1263,6 +1301,8 @@ def run_retrieval_evaluation(
                 "pages": info["verified_pages"],
                 "verified": info["verified"],
                 "chunks": corpus_info["chunks_per_doc"][doc_id],
+                "indexed_chunks": corpus_info["indexed_chunks_per_doc"][doc_id],
+                "excluded_references_chunks": corpus_info["excluded_chunks_per_doc"][doc_id],
             }
             for doc_id, info in verified_docs.items()
         },
@@ -1271,6 +1311,10 @@ def run_retrieval_evaluation(
             "parser_function": "parse_pdf_to_chunks",
             "max_chunk_chars": max_chunk_chars,
             "overlap_chars": overlap_chars,
+            "exclude_references": corpus_info["exclude_references"],
+            "total_parsed_chunks": corpus_info["total_parsed_chunks"],
+            "indexed_chunks": corpus_info["indexed_chunks"],
+            "excluded_references_chunks": corpus_info["excluded_references_chunks"],
             "bm25": "BM25Okapi",
             "tfidf": "l2_normalized_smoothed_idf",
             "stop_words_count": len(_STOP_WORDS),
@@ -1287,6 +1331,8 @@ def run_retrieval_evaluation(
             "anchor_match_mode": anchor_match_mode,
         },
         "parser_evidence_ceiling": parser_ceiling,
+        "filtered_corpus_evidence_ceiling": filtered_ceiling,
+        "removed_by_filter_evidence": removed_by_filter_evidence,
         "timing_ms": {
             "corpus_verify_ms": verify_ms,
             "pdf_parse_total_ms": corpus_info["pdf_parse_total_ms"],
@@ -1378,6 +1424,14 @@ def format_console_report(report: Dict[str, Any]) -> str:
             f"sha256={info['sha256'][:16]}..., verified={info['verified']}"
         )
 
+    rcfg = report["retrieval_config"]
+    lines.append(
+        f"\nIndex coverage (exclude_references={rcfg.get('exclude_references', True)}): "
+        f"parsed={rcfg.get('total_parsed_chunks')}, "
+        f"indexed={rcfg.get('indexed_chunks')}, "
+        f"excluded_references={rcfg.get('excluded_references_chunks')}"
+    )
+
     ceil = report["parser_evidence_ceiling"]
     lines.append("\n--- Parser Evidence Coverage Ceiling (Pre-Ranking) ---")
     lines.append(
@@ -1392,6 +1446,19 @@ def format_console_report(report: Dict[str, Any]) -> str:
         f"Questions 100% available: {ceil['questions_completely_available']}/"
         f"{ceil['answerable_questions']} ({_fmt(ceil['question_complete_availability_rate'])})"
     )
+    fceil = report.get("filtered_corpus_evidence_ceiling")
+    if fceil is not None:
+        lines.append("\n--- Filtered Retrieval-Corpus Evidence Coverage ---")
+        lines.append(
+            f"Required evidence available: {fceil['required_evidence_available']}/"
+            f"{fceil['required_evidence_total']} ({_fmt(fceil['required_evidence_availability_rate'])})"
+        )
+        lines.append(
+            f"Required fact groups available: {fceil['required_fact_groups_available']}/"
+            f"{fceil['required_fact_groups_total']} ({_fmt(fceil['required_fact_group_availability_rate'])})"
+        )
+        removed = report.get("removed_by_filter_evidence", [])
+        lines.append(f"Removed by References filter: {len(removed)}")
 
     lines.append("\n--- Answerable Retrieval Metrics ---")
     for k_key, blk in report["aggregate_metrics"].items():
@@ -1479,6 +1546,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-chunk-chars", type=int, default=1800)
     parser.add_argument("--overlap-chars", type=int, default=150)
     parser.add_argument(
+        "--no-exclude-references",
+        dest="exclude_references",
+        action="store_false",
+        default=True,
+        help="Retain parser-tagged References chunks in the retrieval index (diagnostic ablation)",
+    )
+    parser.add_argument(
         "--include-ungated-diagnostics",
         action="store_true",
         help="Also collect optional ungated score diagnostics separately from baseline metrics",
@@ -1520,6 +1594,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         anchor_match_mode=args.anchor_match_mode,
         max_chunk_chars=args.max_chunk_chars,
         overlap_chars=args.overlap_chars,
+        exclude_references=args.exclude_references,
         include_ungated_diagnostics=args.include_ungated_diagnostics,
     )
     print(format_console_report(report))
