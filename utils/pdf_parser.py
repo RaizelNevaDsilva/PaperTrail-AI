@@ -70,7 +70,16 @@ _SECTION_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r'^\s*(?:[\dIVX]+[\.\d]*\s*\.?\s*)?(?:acknowledg(?:e)?ments?|funding|declarations?)\b', re.IGNORECASE), "Acknowledgments"),
     (re.compile(r'^\s*(?:[\dIVX]+[\.\d]*\s*\.?\s*)?(?:references|bibliography|works?\s+cited)\b', re.IGNORECASE), "References"),
     (re.compile(r'^\s*(?:appendix|appendices|supplementary(?:\s+material)?)\b', re.IGNORECASE), "Appendix"),
+    (re.compile(r'^.+[-–—:]\s*appendi(?:x|ces)\s*$', re.IGNORECASE), "Appendix"),
 ]
+
+_APPENDIX_SUB_MARKER_RE = re.compile(r'^\s*([A-Z])(?:\.(\d+))*\s+(\S.*)$')
+_SPLIT_SECTION_MARKER_RE = re.compile(r'^\s*(?:[\d]+(?:\.\d+)*|[IVX]+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?\s*$')
+_CITATION_ENTRY_RE = re.compile(
+    r'(?:^\s*\[\d{1,3}\]\s+|\b(?:19|20)\d{2}[a-z]?\.\s|\b(?:arXiv\s+preprint|In\s+(?:Proceedings|Advances))\b|\bet\s+al\.)',
+    re.IGNORECASE,
+)
+_TRAILING_WEAK_WORD_RE = re.compile(r'\b(?:of|for|in|to|the|a|an|with|and|from|that|how|on|at|by)$', re.IGNORECASE)
 
 _HEADER_FOOTER_NOISE = re.compile(
     r'^(?:\d{1,4}|page\s+\d+(?:\s+of\s+\d+)?|preprint\.?\s*under\s+review\.?|'
@@ -94,25 +103,90 @@ def _clean_text(text: str) -> str:
     return text.strip()
 
 
-def _detect_heading_section(line: str, is_prominent: bool = False) -> Optional[str]:
+def _detect_heading_section(
+    line: str,
+    is_prominent: bool = False,
+    in_paragraph_continuation: bool = False,
+) -> Optional[str]:
     """
-    Maps a candidate heading line to a canonical section name if it looks like
-    an academic section heading.
+    Maps a candidate heading line to a canonical section name if structural
+    and typographic evidence supports treating it as a section heading.
     """
-    stripped = line.strip().rstrip(":")
-    if not stripped or len(stripped) > 95 or len(stripped.split()) > 12:
+    raw = line.strip()
+    if not raw or len(raw) > 95 or len(raw.split()) > 12:
         return None
-    # Headings typically do not end with sentence punctuation (except colon stripped above)
-    if stripped.endswith((".", ",", ";")) and not re.match(r'^\d+\.', stripped):
+
+    # Never treat bibliography entries (e.g. "[4] ... appendix ... 2020.") as headings
+    if _CITATION_ENTRY_RE.search(raw) or re.search(r'\[\d+\]', raw):
         return None
+
+    # Reject internal sentence splits or unmatched closing parens (wrapped prose)
+    body_for_punct = re.sub(r'^\s*(?:[\dIVX]+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?\s+', '', raw)
+    if re.search(r'[.!?]\s+[A-Za-z0-9]', body_for_punct):
+        return None
+    if re.match(r'^[^\(]*\)', raw):
+        return None
+
+    # Allow bold/prominent short run-in headings ending in ".", reject commas/semicolons
+    stripped = raw.rstrip(":")
+    if stripped.endswith((",", ";", "-")):
+        return None
+    if stripped.endswith("."):
+        has_num = bool(re.match(r'^(?:[\d]+(?:\.\d+)*\.?|[A-Z]\.\d+\.?)\s+\S', stripped))
+        if has_num or (is_prominent and len(stripped.split()) <= 6):
+            stripped = stripped[:-1].strip()
+        else:
+            return None
+
+    # Mid-paragraph wrapped continuations are not headings unless numbered and prominent
+    is_numbered = bool(re.match(r'^\s*(?:[\d]+(?:\.\d+)*|[A-Z](?:\.\d+)+)\.?\s+\S', stripped))
+    if in_paragraph_continuation and not (is_numbered and is_prominent):
+        return None
+
+    # Unprominent unnumbered lines starting lowercase or ending mid-clause are wrapped prose
+    words = stripped.split()
+    if not is_prominent and not is_numbered:
+        if stripped and stripped[0].islower():
+            return None
+        if len(words) > 5 or _TRAILING_WEAK_WORD_RE.search(stripped):
+            return None
 
     for pattern, canonical in _SECTION_PATTERNS:
         if pattern.match(stripped):
-            # Guard against prose sentences starting with "Results show that..."
-            if len(stripped.split()) > 6 and not is_prominent and not re.match(r'^\s*(?:[\dIVX]+[\.\d]*\s+)', stripped):
+            if len(words) > 6 and not is_prominent and not is_numbered:
                 return None
             return canonical
     return None
+
+
+def _is_appendix_letter_heading(line: str, is_prominent: bool, seen_end_matter: bool) -> bool:
+    """
+    Detects structurally supported lettered Appendix headings such as
+    `A Universal Approximators`, `A.1 Notation`, `C Limitations`, or
+    `D Implementation details` once end matter (Conclusion/References) is reached.
+    """
+    if not (seen_end_matter and is_prominent):
+        return False
+    raw = line.strip()
+    if not raw or len(raw) > 95 or len(raw.split()) > 12:
+        return False
+    if _CITATION_ENTRY_RE.search(raw) or re.search(r'\[\d+\]', raw):
+        return False
+    if raw.endswith((",", ";", "-")):
+        return False
+    # Exclude single-letter initials like "A. Smith" inside author lists
+    if re.match(r'^[A-Z]\.\s+[A-Z][a-z]+,\s', raw):
+        return False
+    m = _APPENDIX_SUB_MARKER_RE.match(raw)
+    if not m:
+        return False
+    letter, _sub, rest = m.groups()
+    # Guard against diagram labels (e.g. "A G", "x y") and full sentences starting with article "A "
+    if not re.search(r'[A-Za-z]{3,}', rest):
+        return False
+    if letter == "A" and m.group(2) is None and len(rest.split()) > 6:
+        return False
+    return bool(rest and rest[0].isupper())
 
 
 def _extract_title_from_first_page(doc: pymupdf.Document, pdf_path: str) -> str:
@@ -188,16 +262,11 @@ def _extract_title_from_first_page(doc: pymupdf.Document, pdf_path: str) -> str:
     return os.path.basename(pdf_path)
 
 
-def _extract_ordered_page_blocks(page: pymupdf.Page) -> List[Tuple[str, bool]]:
+def _extract_ordered_page_blocks_detailed(page: pymupdf.Page) -> List[dict]:
     """
-    Extracts text blocks from a single page in true two-column reading order.
-
-    Splits blocks into vertical bands separated by full-width spanning blocks
-    (titles, wide abstracts, wide captions/tables); inside each band, reads
-    left-column blocks top-to-bottom followed by right-column blocks top-to-bottom.
-
-    Returns:
-        List of (block_text, is_prominent_heading_font) tuples.
+    Extracts text blocks from a single page in true two-column reading order
+    with line-level typographic metadata (per-line boldness and font prominence)
+    and bounding boxes so small table fonts and inline bold words do not leak.
     """
     rect = page.rect
     page_w = rect.width or 612.0
@@ -206,33 +275,66 @@ def _extract_ordered_page_blocks(page: pymupdf.Page) -> List[Tuple[str, bool]]:
 
     raw_dict = page.get_text("dict")
 
-    # Compute median body font size on this page for heading prominence detection
-    font_sizes = []
-    parsed_blocks = []
+    # Estimate body font size robustly via character-weighted mode on prose-length
+    # lines (>= 25 non-space chars), preventing 7-9pt table cells from skewing it.
+    prose_font_weights: dict = {}
+    all_font_weights: dict = {}
+    parsed_blocks: List[dict] = []
 
     for block in raw_dict.get("blocks", []):
         if block.get("type", 0) != 0:
             continue
         x0, y0, x1, y1 = block.get("bbox", (0.0, 0.0, 0.0, 0.0))
 
-        lines_out = []
-        block_max_font = 0.0
-        block_is_bold = False
+        is_margin = (y1 < page_h * 0.06) or (y0 > page_h * 0.94)
+        line_records: List[dict] = []
+        lines_out: List[str] = []
+
         for line in block.get("lines", []):
             spans = line.get("spans", [])
-            text = "".join(s.get("text", "") for s in spans).strip()
-            if not text:
+            raw_line = "".join(s.get("text", "") for s in spans)
+            cleaned_line = _clean_text(raw_line)
+            if not cleaned_line:
                 continue
+
+            total_chars = 0
+            bold_chars = 0
+            line_font_weights: dict = {}
             for s in spans:
-                if s.get("text", "").strip():
-                    sz = float(s.get("size", 0.0))
-                    font_sizes.append(sz)
-                    block_max_font = max(block_max_font, sz)
-                    flags = int(s.get("flags", 0))
-                    font_name = str(s.get("font", "")).lower()
-                    if (flags & 16) or "bold" in font_name or "medi" in font_name:
-                        block_is_bold = True
-            lines_out.append(text)
+                stxt = s.get("text", "").strip()
+                if not stxt:
+                    continue
+                nchars = len(re.sub(r'\s+', '', stxt))
+                if nchars == 0:
+                    continue
+                sz = round(float(s.get("size", 0.0)), 1)
+                flags = int(s.get("flags", 0))
+                font_name = str(s.get("font", "")).lower()
+                is_bold_span = bool((flags & 16) or "bold" in font_name or "medi" in font_name)
+
+                total_chars += nchars
+                if is_bold_span:
+                    bold_chars += nchars
+                line_font_weights[sz] = line_font_weights.get(sz, 0) + nchars
+                if not is_margin:
+                    all_font_weights[sz] = all_font_weights.get(sz, 0) + nchars
+
+            if not is_margin and total_chars >= 25:
+                for sz, w in line_font_weights.items():
+                    prose_font_weights[sz] = prose_font_weights.get(sz, 0) + w
+
+            dom_font = (
+                max(line_font_weights.items(), key=lambda item: (item[1], item[0]))[0]
+                if line_font_weights
+                else 10.0
+            )
+            line_is_bold = (total_chars > 0) and (bold_chars / total_chars >= 0.65)
+            lines_out.append(cleaned_line)
+            line_records.append({
+                "text": cleaned_line,
+                "is_bold": line_is_bold,
+                "dom_font": dom_font,
+            })
 
         if not lines_out:
             continue
@@ -241,8 +343,6 @@ def _extract_ordered_page_blocks(page: pymupdf.Page) -> List[Tuple[str, bool]]:
         if not joined:
             continue
 
-        # Strip running margin headers and footers (top 5% / bottom 5%)
-        is_margin = (y1 < page_h * 0.06) or (y0 > page_h * 0.94)
         if is_margin and (len(joined) < 80 or _HEADER_FOOTER_NOISE.match(joined)):
             continue
         if _HEADER_FOOTER_NOISE.match(joined):
@@ -254,18 +354,26 @@ def _extract_ordered_page_blocks(page: pymupdf.Page) -> List[Tuple[str, bool]]:
             "x1": x1,
             "y1": y1,
             "text": joined,
-            "max_font": block_max_font,
-            "is_bold": block_is_bold,
+            "lines": line_records,
         })
 
     if not parsed_blocks:
         return []
 
-    font_sizes.sort()
-    median_font = font_sizes[len(font_sizes) // 2] if font_sizes else 10.0
+    weight_source = prose_font_weights if prose_font_weights else all_font_weights
+    body_font = (
+        max(weight_source.items(), key=lambda item: (item[1], item[0]))[0]
+        if weight_source
+        else 10.0
+    )
 
     for blk in parsed_blocks:
-        blk["is_prominent"] = blk["is_bold"] or (blk["max_font"] >= median_font + 0.8)
+        any_prominent = False
+        for lr in blk["lines"]:
+            lr["is_prominent"] = bool(lr["is_bold"] or (lr["dom_font"] >= body_font + 0.6))
+            if lr["is_prominent"]:
+                any_prominent = True
+        blk["is_prominent"] = any_prominent
 
     # Classify each block as spanning, left column, or right column
     spanning = []
@@ -274,22 +382,24 @@ def _extract_ordered_page_blocks(page: pymupdf.Page) -> List[Tuple[str, bool]]:
         width = blk["x1"] - blk["x0"]
         crosses_mid = (blk["x0"] < mid_x - 24.0) and (blk["x1"] > mid_x + 24.0)
         if crosses_mid or width > page_w * 0.56:
+            blk["col"] = "span"
             spanning.append(blk)
         else:
+            blk["col"] = "left" if ((blk["x0"] + blk["x1"]) / 2.0) < mid_x else "right"
             columnar.append(blk)
 
-    # Check if the page actually has two distinct columns
-    left_count = sum(1 for b in columnar if ((b["x0"] + b["x1"]) / 2.0) < mid_x)
-    right_count = sum(1 for b in columnar if ((b["x0"] + b["x1"]) / 2.0) >= mid_x)
+    left_count = sum(1 for b in columnar if b["col"] == "left")
+    right_count = sum(1 for b in columnar if b["col"] == "right")
     has_two_columns = left_count >= 1 and right_count >= 1
 
     if not has_two_columns:
         ordered = sorted(parsed_blocks, key=lambda b: (round(b["y0"], 1), b["x0"]))
-        return [(b["text"], b["is_prominent"]) for b in ordered]
+        for b in ordered:
+            b["has_two_columns"] = False
+        return ordered
 
-    # Band columnar blocks between spanning blocks ordered top-to-bottom
     spanning_sorted = sorted(spanning, key=lambda b: (b["y0"], b["x0"]))
-    ordered_blocks = []
+    ordered_blocks: List[dict] = []
 
     bands: List[Tuple[float, float, Optional[dict]]] = []
     prev_y = -1e9
@@ -307,39 +417,58 @@ def _extract_ordered_page_blocks(page: pymupdf.Page) -> List[Tuple[str, bool]]:
         for idx, _ in in_band:
             assigned.add(idx)
 
-        left_col = sorted(
-            [b for _, b in in_band if ((b["x0"] + b["x1"]) / 2.0) < mid_x],
-            key=lambda b: (b["y0"], b["x0"]),
-        )
-        right_col = sorted(
-            [b for _, b in in_band if ((b["x0"] + b["x1"]) / 2.0) >= mid_x],
-            key=lambda b: (b["y0"], b["x0"]),
-        )
+        left_col = sorted([b for _, b in in_band if b["col"] == "left"], key=lambda b: (b["y0"], b["x0"]))
+        right_col = sorted([b for _, b in in_band if b["col"] == "right"], key=lambda b: (b["y0"], b["x0"]))
         ordered_blocks.extend(left_col)
         ordered_blocks.extend(right_col)
         if sp_block is not None:
             ordered_blocks.append(sp_block)
+            # Keep narrow side-by-side float blocks overlapping [sp.y0, sp.y1) in place
+            # rather than deferring them past Conclusion/References at page bottom.
+            overlap_side = [
+                (idx, b) for idx, b in enumerate(columnar)
+                if idx not in assigned and sp_block["y0"] - 4.0 <= b["y0"] < sp_block["y1"] + 4.0
+            ]
+            for idx, _ in overlap_side:
+                assigned.add(idx)
+            ordered_blocks.extend(
+                sorted([b for _, b in overlap_side], key=lambda b: (b["y0"], b["x0"]))
+            )
 
-    # Catch any straggler blocks
     for idx, b in enumerate(columnar):
         if idx not in assigned:
             ordered_blocks.append(b)
 
-    return [(b["text"], b["is_prominent"]) for b in ordered_blocks]
+    for b in ordered_blocks:
+        b["has_two_columns"] = True
+    return ordered_blocks
 
 
-def _extract_markdown_tables(page: pymupdf.Page) -> List[str]:
-    """Extracts ruled/booktabs tables on a page as Markdown tables using PyMuPDF."""
-    tables_md: List[str] = []
+def _extract_ordered_page_blocks(page: pymupdf.Page) -> List[Tuple[str, bool]]:
+    """
+    Extracts text blocks from a single page in true two-column reading order.
+
+    Returns:
+        List of (block_text, is_prominent_heading_font) tuples.
+    """
+    detailed = _extract_ordered_page_blocks_detailed(page)
+    return [(b["text"], bool(b["is_prominent"])) for b in detailed]
+
+
+def _extract_markdown_tables_with_bboxes(
+    page: pymupdf.Page,
+) -> List[Tuple[str, Tuple[float, float, float, float]]]:
+    """Extracts ruled/booktabs tables on a page as `(markdown, bbox)` pairs."""
+    tables_out: List[Tuple[str, Tuple[float, float, float, float]]] = []
     try:
         finder = page.find_tables(strategy="lines")
     except TypeError:
         try:
             finder = page.find_tables()
         except Exception:
-            return tables_md
+            return tables_out
     except Exception:
-        return tables_md
+        return tables_out
 
     for table in getattr(finder, "tables", []) or []:
         try:
@@ -373,9 +502,15 @@ def _extract_markdown_tables(page: pymupdf.Page) -> List[str]:
         for row in cleaned_rows[1:]:
             padded = row + [""] * (len(header) - len(row))
             md_lines.append("| " + " | ".join(padded[:len(header)]) + " |")
-        tables_md.append("\n".join(md_lines))
+        bbox = tuple(float(v) for v in getattr(table, "bbox", (0.0, 0.0, 0.0, 0.0)))
+        tables_out.append(("\n".join(md_lines), bbox))
 
-    return tables_md
+    return tables_out
+
+
+def _extract_markdown_tables(page: pymupdf.Page) -> List[str]:
+    """Extracts ruled/booktabs tables on a page as Markdown tables using PyMuPDF."""
+    return [md for md, _ in _extract_markdown_tables_with_bboxes(page)]
 
 
 def _split_into_chunks(
@@ -438,6 +573,20 @@ def parse_pdf_to_chunks(
     Parses a PDF using PyMuPDF (fitz) with two-column reading-order reconstruction,
     table extraction, and section-aware chunking.
 
+    References / Appendix state transition rules:
+    - Entering a genuine `References` heading sets `in_references = True` and
+      `in_appendix = False`. While `in_references` is active, unprominent or
+      citation-like lines (including paper titles containing "appendix" or
+      "dataset") cannot alter `current_section`.
+    - Exiting `References` into `Appendix` occurs only on a structural Appendix
+      signal: a standard `Appendix`/`Appendices` heading, a prominent title
+      ending with `- Appendix`, or a prominent lettered Appendix heading (`A ...`,
+      `A.1 ...`, `B ...`) after end matter (`Conclusion` or `References`).
+    - Once `in_appendix = True`, subsections such as `Limitations` or
+      `Implementation Details` preserve canonical `section="Appendix"` while
+      retaining their original heading text (`## <title>`). `in_appendix` is
+      exited only if a later prominent `References` heading appears.
+
     Each emitted `ParsedChunk` is tagged with `paper_title`, `section`, and `page_number`.
     """
     if not os.path.exists(pdf_path):
@@ -460,23 +609,33 @@ def parse_pdf_to_chunks(
         authors = [a.strip() for a in re.split(r'[;,]|\band\b', raw_author) if a.strip()] if raw_author else []
 
         current_section = "Front Matter"
+        in_references = False
+        in_appendix = False
+        seen_end_matter = False
+
         chunks: List[ParsedChunk] = []
         full_text_parts: List[str] = []
         warnings: List[str] = []
         chunk_counter = 0
 
+        col_order_rank = {"left": 0, "right": 1, "span": 2}
+
         for page_idx in range(len(doc)):
             page = doc[page_idx]
             page_number = page_idx + 1
-            blocks = _extract_ordered_page_blocks(page)
-            tables_md = _extract_markdown_tables(page)
+            page_start_section = current_section
+            blocks_detailed = _extract_ordered_page_blocks_detailed(page)
+            tables_with_bbox = _extract_markdown_tables_with_bboxes(page)
 
-            if not blocks and not tables_md:
+            if not blocks_detailed and not tables_with_bbox:
                 warnings.append(f"Page {page_number} contained no extractable text (possibly scanned image).")
                 continue
 
             # Buffer text per section encountered on this page to preserve exact page provenance
             page_section_buffers: List[Tuple[str, List[str]]] = []
+            # Record reading-order section checkpoints for accurate table section attribution
+            block_checkpoints: List[Tuple[int, float, str]] = []
+            has_two_columns = bool(blocks_detailed and blocks_detailed[0].get("has_two_columns", False))
 
             def _append_to_page_section(sec: str, txt: str) -> None:
                 if page_section_buffers and page_section_buffers[-1][0] == sec:
@@ -484,24 +643,108 @@ def parse_pdf_to_chunks(
                 else:
                     page_section_buffers.append((sec, [txt]))
 
-            for block_text, is_prominent in blocks:
-                # Inspect line-by-line within a block so inline headings switch section cleanly
-                lines = block_text.split("\n")
+            for blk in blocks_detailed:
+                lines_meta = blk["lines"]
                 body_acc: List[str] = []
+                blk_col = blk.get("col", "span")
+                blk_col_rank = col_order_rank.get(blk_col, 2) if has_two_columns else 0
+                blk_start_section = current_section
 
-                for line in lines:
-                    detected = _detect_heading_section(line, is_prominent=is_prominent)
-                    if detected:
+                i = 0
+                while i < len(lines_meta):
+                    lm = lines_meta[i]
+                    line_txt = lm["text"]
+                    line_prom = bool(lm["is_prominent"])
+
+                    # Merge split section markers (e.g. "A\nUniversal Approximators", "8\nConclusion")
+                    cand_txt = line_txt
+                    cand_prom = line_prom
+                    consumed = 1
+                    if (
+                        i + 1 < len(lines_meta)
+                        and _SPLIT_SECTION_MARKER_RE.match(line_txt)
+                        and (line_prom or lines_meta[i + 1]["is_prominent"])
+                    ):
+                        next_lm = lines_meta[i + 1]
+                        cand_txt = f"{line_txt.strip()} {next_lm['text'].strip()}"
+                        cand_prom = bool(line_prom or next_lm["is_prominent"])
+                        consumed = 2
+
+                    prev_line = body_acc[-1] if body_acc else ""
+                    in_para_cont = bool(prev_line) and not prev_line.rstrip().endswith((".", "?", "!", ":"))
+
+                    detected = _detect_heading_section(
+                        cand_txt,
+                        is_prominent=cand_prom,
+                        in_paragraph_continuation=in_para_cont,
+                    )
+                    is_letter_app = (
+                        not in_para_cont
+                        and _is_appendix_letter_heading(cand_txt, cand_prom, seen_end_matter)
+                    )
+
+                    accepted_heading = False
+                    if detected == "References":
+                        if not in_references or cand_prom:
+                            if body_acc:
+                                _append_to_page_section(current_section, "\n".join(body_acc))
+                                body_acc = []
+                            current_section = "References"
+                            in_references = True
+                            in_appendix = False
+                            seen_end_matter = True
+                            _append_to_page_section(current_section, f"## {cand_txt.strip()}")
+                            accepted_heading = True
+                    elif detected == "Appendix" or is_letter_app:
                         if body_acc:
                             _append_to_page_section(current_section, "\n".join(body_acc))
                             body_acc = []
-                        current_section = detected
-                        _append_to_page_section(current_section, f"## {line.strip()}")
+                        current_section = "Appendix"
+                        in_appendix = True
+                        in_references = False
+                        seen_end_matter = True
+                        _append_to_page_section(current_section, f"## {cand_txt.strip()}")
+                        accepted_heading = True
+                    elif detected is not None:
+                        if in_references:
+                            # Remain strictly in References unless prominent Acknowledgments
+                            if detected == "Acknowledgments" and cand_prom and not in_para_cont:
+                                if body_acc:
+                                    _append_to_page_section(current_section, "\n".join(body_acc))
+                                    body_acc = []
+                                current_section = detected
+                                in_references = False
+                                _append_to_page_section(current_section, f"## {cand_txt.strip()}")
+                                accepted_heading = True
+                        elif in_appendix:
+                            # Preserve canonical section="Appendix" while retaining subsection title
+                            if body_acc:
+                                _append_to_page_section(current_section, "\n".join(body_acc))
+                                body_acc = []
+                            current_section = "Appendix"
+                            _append_to_page_section(current_section, f"## {cand_txt.strip()}")
+                            accepted_heading = True
+                        else:
+                            if body_acc:
+                                _append_to_page_section(current_section, "\n".join(body_acc))
+                                body_acc = []
+                            current_section = detected
+                            if detected in ("Conclusion", "Acknowledgments"):
+                                seen_end_matter = True
+                            _append_to_page_section(current_section, f"## {cand_txt.strip()}")
+                            accepted_heading = True
+
+                    if accepted_heading:
+                        i += consumed
                     else:
-                        body_acc.append(line)
+                        body_acc.append(line_txt)
+                        i += 1
 
                 if body_acc:
                     _append_to_page_section(current_section, "\n".join(body_acc))
+
+                # Checkpoint the section active at the start vs end of this block
+                block_checkpoints.append((blk_col_rank, float(blk["y0"]), blk_start_section, current_section))
 
             for sec, parts in page_section_buffers:
                 sec_text = "\n\n".join(parts).strip()
@@ -522,9 +765,23 @@ def parse_pdf_to_chunks(
                         )
                     )
 
-            for t_idx, table_md in enumerate(tables_md, start=1):
+            page_w = page.rect.width or 612.0
+            mid_x = page_w / 2.0
+            for t_idx, (table_md, (tx0, ty0, tx1, _ty1)) in enumerate(tables_with_bbox, start=1):
                 chunk_counter += 1
-                table_section = current_section if current_section != "References" else "Results & Findings"
+                if has_two_columns:
+                    crosses_mid = (tx0 < mid_x - 24.0) and (tx1 > mid_x + 24.0)
+                    if crosses_mid or (tx1 - tx0) > page_w * 0.56:
+                        t_col_rank = 2
+                    else:
+                        t_col_rank = 0 if ((tx0 + tx1) / 2.0) < mid_x else 1
+                else:
+                    t_col_rank = 0
+
+                table_section = page_start_section
+                for b_col_rank, b_y0, _b_start, b_end in block_checkpoints:
+                    if b_y0 <= ty0 + 6.0 and (not has_two_columns or b_col_rank <= t_col_rank):
+                        table_section = b_end
                 chunks.append(
                     ParsedChunk(
                         chunk_id=f"p{page_number}_t{t_idx}_{chunk_counter}",
