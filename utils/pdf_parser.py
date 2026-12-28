@@ -6,6 +6,7 @@ table content, detect section boundaries, and emit structured chunks tagged with
 paper_title, section, and page_number.
 """
 
+import hashlib
 import os
 import re
 from typing import List, Optional, Tuple
@@ -23,12 +24,14 @@ class ParsedChunk(BaseModel):
     page_number: int
     text: str
     is_table: bool = False
+    doc_sha256: str = ""
 
 
 class ParsedDocument(BaseModel):
     """Full structured parse result for one PDF document."""
 
     paper_title: str
+    doc_sha256: str = ""
     authors: List[str] = Field(default_factory=list)
     page_count: int = 0
     chunks: List[ParsedChunk] = Field(default_factory=list)
@@ -93,11 +96,48 @@ _GENERIC_PDF_TITLES = re.compile(
 )
 
 
+_LIGATURES = (
+    ("\ufb00", "ff"),
+    ("\ufb01", "fi"),
+    ("\ufb02", "fl"),
+    ("\ufb03", "ffi"),
+    ("\ufb04", "ffl"),
+)
+
+
+def _compute_file_sha256(pdf_path: str) -> str:
+    """Computes the lowercase 64-character hex SHA-256 digest of a PDF file."""
+    h = hashlib.sha256()
+    with open(pdf_path, "rb") as fh:
+        for block in iter(lambda: fh.read(65536), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def _clean_text(text: str) -> str:
-    """Normalizes ligatures, hyphenated line wraps, and excess whitespace."""
+    """
+    Normalizes Unicode ligatures, soft hyphens, conservative line-wrap
+    dehyphenation, and excess whitespace while preserving compound hyphens,
+    acronyms, scientific notation, and numerical values.
+
+    Dehyphenation rules:
+    1. Rejoin lowercase word continuations (`([A-Za-z])-\\n([a-z])` -> `\\1\\2`).
+    2. Rejoin short TitleCase prefixes broken before CamelCase tails
+       (`\\b([A-Z][a-z]{1,2})-\\n([A-Z][a-z]{2,})` -> `\\1\\2`, e.g., `Py-\\nTorch` -> `PyTorch`),
+       while preserving multi-capital / longer compounds (`RoBERTa-\\nLarge`, `BigBird-\\nPegasus`).
+    3. Rejoin remaining alphanumeric line-wrap hyphens WITH the hyphen kept
+       (`([A-Za-z0-9])-\\n([A-Za-z0-9])` -> `\\1-\\2`, e.g., `UTF-\\n8` -> `UTF-8`),
+       leaving space-preceded binary minus operators untouched.
+    """
     text = text.replace("\u00ad", "")
-    # Rejoin words split by end-of-line hyphenation
-    text = re.sub(r'([A-Za-z])-\n([a-z])', r'\1\2', text)
+    for src, dst in _LIGATURES:
+        text = text.replace(src, dst)
+    # 1. Lowercase continuation wraps (optional trailing/leading spaces on line wrap)
+    text = re.sub(r'([A-Za-z])-\s*\n\s*([a-z])', r'\1\2', text)
+    # 2. Short TitleCase prefix broken before CamelCase continuation (e.g. Py-\nTorch)
+    text = re.sub(r'\b([A-Z][a-z]{1,2})-\s*\n\s*([A-Z][a-z]{2,})', r'\1\2', text)
+    # 3. Remaining alphanumeric compound/acronym/numeric wraps: keep the hyphen, drop newline
+    text = re.sub(r'([A-Za-z0-9])-\s*\n\s*([A-Za-z0-9])', r'\1-\2', text)
     text = re.sub(r'[ \t]+', ' ', text)
     text = re.sub(r'\n{3,}', '\n\n', text)
     return text.strip()
@@ -513,12 +553,97 @@ def _extract_markdown_tables(page: pymupdf.Page) -> List[str]:
     return [md for md, _ in _extract_markdown_tables_with_bboxes(page)]
 
 
+def _select_word_safe_overlap(prev_chunk: str, overlap_chars: int) -> str:
+    """
+    Selects a trailing overlap snippet up to `overlap_chars` from `prev_chunk`
+    snapped to a sentence or complete word boundary (never mid-word).
+    """
+    if overlap_chars <= 0 or not prev_chunk or len(prev_chunk) < 2:
+        return ""
+    window = min(overlap_chars, len(prev_chunk) - 1)
+    start_idx = len(prev_chunk) - window
+
+    # Prefer starting overlap on a complete sentence boundary inside the tail window
+    sent_match = re.search(r'(?<=[.!?])\s+(?=\S)', prev_chunk[start_idx:])
+    if sent_match and (start_idx + sent_match.end()) < len(prev_chunk):
+        return prev_chunk[start_idx + sent_match.end():].strip()
+
+    # If start_idx already falls right after whitespace, it begins a whole word
+    if prev_chunk[start_idx - 1].isspace():
+        return prev_chunk[start_idx:].strip()
+
+    # Otherwise advance to the first whitespace boundary so no word is cut
+    ws_match = re.search(r'\s+', prev_chunk[start_idx:])
+    if ws_match and (start_idx + ws_match.end()) < len(prev_chunk):
+        return prev_chunk[start_idx + ws_match.end():].strip()
+
+    return ""
+
+
+def _split_long_unit_word_safe(
+    unit: str,
+    max_chunk_chars: int,
+    overlap_chars: int,
+) -> List[str]:
+    """
+    Splits an overlong paragraph/sentence on complete word boundaries up to
+    `max_chunk_chars`. Unavoidably slices strictly advancing substrings only if
+    a single unbroken non-whitespace token exceeds `max_chunk_chars`.
+    """
+    words = unit.split()
+    if not words:
+        return []
+
+    pieces: List[str] = []
+    buf = ""
+    ov_budget = min(overlap_chars, max(0, max_chunk_chars // 2))
+
+    for word in words:
+        if len(word) > max_chunk_chars:
+            if buf:
+                pieces.append(buf)
+                buf = ""
+            step = max(1, max_chunk_chars - ov_budget)
+            pos = 0
+            while pos < len(word):
+                piece = word[pos:pos + max_chunk_chars]
+                pieces.append(piece)
+                if pos + max_chunk_chars >= len(word):
+                    break
+                pos += step
+            continue
+
+        if not buf:
+            buf = word
+        elif len(buf) + 1 + len(word) <= max_chunk_chars:
+            buf = f"{buf} {word}"
+        else:
+            pieces.append(buf)
+            ov = _select_word_safe_overlap(buf, overlap_chars)
+            if ov and len(ov) + 1 + len(word) <= max_chunk_chars:
+                buf = f"{ov} {word}"
+            else:
+                buf = word
+
+    if buf:
+        pieces.append(buf)
+    return pieces
+
+
 def _split_into_chunks(
     text: str,
     max_chunk_chars: int = 1800,
     overlap_chars: int = 150,
 ) -> List[str]:
-    """Splits section text on paragraph/sentence boundaries with light overlap."""
+    """
+    Splits section text along paragraph, sentence, and whitespace boundaries
+    while preserving complete words at overlap boundaries and guaranteeing
+    non-empty chunks up to `max_chunk_chars` (except single unbroken tokens
+    which are safely sliced with forward progress).
+    """
+    if max_chunk_chars <= 0:
+        raise ValueError(f"max_chunk_chars must be positive; got {max_chunk_chars}")
+
     text = text.strip()
     if not text:
         return []
@@ -529,37 +654,60 @@ def _split_into_chunks(
     chunks: List[str] = []
     current = ""
 
+    def _emit(chunk_str: str) -> None:
+        cleaned = chunk_str.strip()
+        if cleaned:
+            chunks.append(cleaned)
+
     for para in paragraphs:
         if len(para) > max_chunk_chars:
             if current:
-                chunks.append(current.strip())
+                _emit(current)
                 current = ""
-            sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])', para)
+
+            sentences = [
+                s.strip()
+                for s in re.split(r'(?<=[.!?])\s+(?=[A-Z0-9\(\[\"\'“])', para)
+                if s.strip()
+            ]
             buf = ""
             for sent in sentences:
-                if len(buf) + len(sent) + 1 <= max_chunk_chars:
-                    buf = f"{buf} {sent}".strip()
-                else:
+                if len(sent) > max_chunk_chars:
                     if buf:
-                        chunks.append(buf.strip())
-                    if len(sent) > max_chunk_chars:
-                        for start in range(0, len(sent), max_chunk_chars - overlap_chars):
-                            chunks.append(sent[start:start + max_chunk_chars].strip())
+                        _emit(buf)
                         buf = ""
+                    sub_pieces = _split_long_unit_word_safe(sent, max_chunk_chars, overlap_chars)
+                    for sp in sub_pieces[:-1]:
+                        _emit(sp)
+                    if sub_pieces:
+                        buf = sub_pieces[-1]
+                elif not buf:
+                    buf = sent
+                elif len(buf) + 1 + len(sent) <= max_chunk_chars:
+                    buf = f"{buf} {sent}"
+                else:
+                    _emit(buf)
+                    ov = _select_word_safe_overlap(buf, overlap_chars)
+                    if ov and len(ov) + 1 + len(sent) <= max_chunk_chars:
+                        buf = f"{ov} {sent}"
                     else:
                         buf = sent
             if buf:
                 current = buf
-        elif len(current) + len(para) + 2 <= max_chunk_chars:
-            current = f"{current}\n\n{para}".strip()
+        elif not current:
+            current = para
+        elif len(current) + 2 + len(para) <= max_chunk_chars:
+            current = f"{current}\n\n{para}"
         else:
-            if current:
-                chunks.append(current.strip())
-            tail = current[-overlap_chars:].strip() if overlap_chars and current else ""
-            current = f"{tail}\n\n{para}".strip() if tail and len(tail) + len(para) + 2 <= max_chunk_chars else para
+            _emit(current)
+            tail = _select_word_safe_overlap(current, overlap_chars)
+            if tail and len(tail) + 2 + len(para) <= max_chunk_chars:
+                current = f"{tail}\n\n{para}"
+            else:
+                current = para
 
     if current.strip():
-        chunks.append(current.strip())
+        _emit(current)
 
     return chunks
 
@@ -596,6 +744,8 @@ def parse_pdf_to_chunks(
         )
 
     try:
+        doc_sha256 = _compute_file_sha256(pdf_path)
+        doc_prefix = doc_sha256[:12]
         doc = pymupdf.open(pdf_path)
     except Exception as exc:
         return ParsedDocument(
@@ -747,7 +897,7 @@ def parse_pdf_to_chunks(
                 block_checkpoints.append((blk_col_rank, float(blk["y0"]), blk_start_section, current_section))
 
             for sec, parts in page_section_buffers:
-                sec_text = "\n\n".join(parts).strip()
+                sec_text = _clean_text("\n\n".join(parts))
                 if not sec_text:
                     continue
                 full_text_parts.append(f"[Page {page_number} | {sec}]\n{sec_text}")
@@ -756,12 +906,13 @@ def parse_pdf_to_chunks(
                     chunk_counter += 1
                     chunks.append(
                         ParsedChunk(
-                            chunk_id=f"p{page_number}_c{chunk_counter}",
+                            chunk_id=f"{doc_prefix}_p{page_number}_c{chunk_counter}",
                             paper_title=paper_title,
                             section=sec,
                             page_number=page_number,
                             text=piece,
                             is_table=False,
+                            doc_sha256=doc_sha256,
                         )
                     )
 
@@ -784,12 +935,13 @@ def parse_pdf_to_chunks(
                         table_section = b_end
                 chunks.append(
                     ParsedChunk(
-                        chunk_id=f"p{page_number}_t{t_idx}_{chunk_counter}",
+                        chunk_id=f"{doc_prefix}_p{page_number}_t{t_idx}_{chunk_counter}",
                         paper_title=paper_title,
                         section=table_section,
                         page_number=page_number,
                         text=f"[Extracted Table | Page {page_number}]\n{table_md}",
                         is_table=True,
+                        doc_sha256=doc_sha256,
                     )
                 )
                 full_text_parts.append(f"[Page {page_number} | {table_section} | Table]\n{table_md}")
@@ -799,6 +951,7 @@ def parse_pdf_to_chunks(
 
         return ParsedDocument(
             paper_title=paper_title,
+            doc_sha256=doc_sha256,
             authors=authors,
             page_count=len(doc),
             chunks=chunks,

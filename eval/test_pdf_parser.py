@@ -11,8 +11,10 @@ Constructs controlled in-memory/temporary PyMuPDF documents verifying:
 - Preservation of physical PDF page numbers, chunk text, chunk_id format, and tables.
 """
 
+import hashlib
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -23,7 +25,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from utils.pdf_parser import parse_pdf_to_chunks
+from utils.pdf_parser import ParsedChunk, _clean_text, _split_into_chunks, parse_pdf_to_chunks
 
 
 def _draw_ruled_table(page: pymupdf.Page, x0: float, y0: float, rows) -> None:
@@ -209,14 +211,152 @@ class TestPDFParserSectionIntegrity(unittest.TestCase):
 
         pdf_path = self._build_temp_pdf(_build)
         parsed = parse_pdf_to_chunks(str(pdf_path))
+        prefix = parsed.doc_sha256[:12]
+        self.assertEqual(len(parsed.doc_sha256), 64)
         table_chunks = [c for c in parsed.chunks if c.is_table]
         self.assertEqual(len(table_chunks), 1)
         self.assertEqual(table_chunks[0].section, "References")
         self.assertEqual(table_chunks[0].page_number, 1)
-        self.assertRegex(table_chunks[0].chunk_id, r"^p1_t1_\d+$")
+        self.assertRegex(table_chunks[0].chunk_id, rf"^{prefix}_p1_t1_\d+$")
 
         prose_chunks = [c for c in parsed.chunks if not c.is_table]
-        self.assertTrue(all(re.match(r"^p\d+_c\d+$", c.chunk_id) for c in prose_chunks))
+        self.assertTrue(all(re.match(rf"^{prefix}_p\d+_c\d+$", c.chunk_id) for c in prose_chunks))
+
+
+class TestConservativeDehyphenation(unittest.TestCase):
+    def test_dehyphenation_positive_negative_and_scientific_notation(self):
+        raw = (
+            "An ef\ufb01cient \ufb02ow com-\nputed in Py-\nTorch with UTF-\n8 support, "
+            "using RoBERTa-\nLarge and BigBird-\nPegasus at 128-\ntoken windows.\n"
+            "Metrics: 91.4% ± 0.2, 1 × 10−5, α ≤ 0.05, loss x -\ny, soft\u00adhyphen."
+        )
+        cleaned = _clean_text(raw)
+        self.assertIn("efficient flow computed in PyTorch", cleaned)
+        self.assertIn("UTF-8 support", cleaned)
+        self.assertIn("RoBERTa-Large", cleaned)
+        self.assertIn("BigBird-Pegasus", cleaned)
+        self.assertIn("128-token windows", cleaned)
+        self.assertIn("91.4% ± 0.2", cleaned)
+        self.assertIn("1 × 10−5", cleaned)
+        self.assertIn("α ≤ 0.05", cleaned)
+        self.assertIn("x -\ny", cleaned)
+        self.assertIn("softhyphen", cleaned)
+
+
+class TestWordSafeChunking(unittest.TestCase):
+    def test_empty_and_small_inputs(self):
+        self.assertEqual(_split_into_chunks(""), [])
+        self.assertEqual(_split_into_chunks("   \n\n  "), [])
+        self.assertEqual(_split_into_chunks("Short text."), ["Short text."])
+
+    def test_word_safe_overlap_and_max_length(self):
+        # Multiple multi-sentence paragraphs forcing several splits & overlaps
+        para = (
+            "Transformer attention scales quadratically across very long documents "
+            "whenever every query token attends to every key token across the sequence. "
+            "Sparse routing mitigates this memory bottleneck in practice cleanly."
+        )
+        full_text = "\n\n".join([f"Paragraph {i}. {para}" for i in range(1, 16)])
+        chunks = _split_into_chunks(full_text, max_chunk_chars=500, overlap_chars=120)
+
+        self.assertGreater(len(chunks), 3)
+        for idx, ch in enumerate(chunks):
+            self.assertTrue(ch.strip())
+            self.assertLessEqual(len(ch), 500)
+            if idx > 0:
+                first_tok = ch.lstrip().split()[0]
+                # Every overlapping chunk must start on a real complete word from full_text
+                self.assertIn(first_tok, full_text.split())
+
+        # Every paragraph marker must appear in at least one chunk in ascending order
+        last_chunk_idx = 0
+        for i in range(1, 16):
+            marker = f"Paragraph {i}."
+            found_at = next(
+                (j for j in range(last_chunk_idx, len(chunks)) if marker in chunks[j]),
+                None,
+            )
+            self.assertIsNotNone(found_at, msg=f"Missing {marker}")
+            last_chunk_idx = found_at
+
+    def test_overlong_sentence_and_unbroken_token_forward_progress(self):
+        long_sent = " ".join(f"tokenword{i:03d}" for i in range(250)) + "."
+        chunks = _split_into_chunks(long_sent, max_chunk_chars=400, overlap_chars=80)
+        self.assertGreater(len(chunks), 4)
+        all_words = set(long_sent.split())
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 400)
+            self.assertTrue(ch.strip())
+            for tok in ch.split():
+                self.assertIn(tok, all_words)
+
+        unbroken = "Z" * 1200 + " trailing word"
+        ub_chunks = _split_into_chunks(unbroken, max_chunk_chars=300, overlap_chars=60)
+        self.assertTrue(ub_chunks)
+        for ch in ub_chunks:
+            self.assertTrue(ch.strip())
+            self.assertLessEqual(len(ch), 300)
+        self.assertTrue(any("trailing word" in ch for ch in ub_chunks))
+
+
+class TestDocumentIdentityAndProvenance(unittest.TestCase):
+    def test_deterministic_content_sha_and_collision_prevention(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dir_a = root / "a"
+            dir_b = root / "b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+
+            pdf_a1 = dir_a / "paper.pdf"
+            pdf_a2 = dir_b / "renamed_copy.pdf"
+            pdf_b = dir_b / "paper.pdf"  # Identical filename & title, different body!
+
+            doc1 = pymupdf.open()
+            p1 = doc1.new_page()
+            p1.insert_text((72, 72), "Shared Study Title", fontname="hebo", fontsize=14)
+            p1.insert_text((72, 110), "1. Introduction", fontname="hebo", fontsize=12)
+            p1.insert_text((72, 130), "First version reports accuracy 88.5 percent.", fontname="helv", fontsize=11)
+            doc1.save(str(pdf_a1))
+            doc1.close()
+
+            shutil.copy2(pdf_a1, pdf_a2)
+
+            doc2 = pymupdf.open()
+            p2 = doc2.new_page()
+            p2.insert_text((72, 72), "Shared Study Title", fontname="hebo", fontsize=14)
+            p2.insert_text((72, 110), "1. Introduction", fontname="hebo", fontsize=12)
+            p2.insert_text((72, 130), "Second distinct version reports accuracy 91.2 percent.", fontname="helv", fontsize=11)
+            doc2.save(str(pdf_b))
+            doc2.close()
+
+            expected_sha = hashlib.sha256(pdf_a1.read_bytes()).hexdigest()
+            res_a1 = parse_pdf_to_chunks(str(pdf_a1))
+            res_a2 = parse_pdf_to_chunks(str(pdf_a2))
+            res_b = parse_pdf_to_chunks(str(pdf_b))
+
+            self.assertEqual(res_a1.doc_sha256, expected_sha)
+            self.assertEqual(res_a1.doc_sha256, res_a2.doc_sha256)
+            self.assertEqual([c.chunk_id for c in res_a1.chunks], [c.chunk_id for c in res_a2.chunks])
+
+            # Same title & basename ("paper.pdf"), different bytes -> distinct hashes & zero chunk_id collisions
+            self.assertNotEqual(res_a1.doc_sha256, res_b.doc_sha256)
+            ids_a = {c.chunk_id for c in res_a1.chunks}
+            ids_b = {c.chunk_id for c in res_b.chunks}
+            self.assertEqual(len(ids_a & ids_b), 0)
+            self.assertTrue(all(c.doc_sha256 == res_a1.doc_sha256 for c in res_a1.chunks))
+            self.assertTrue(all(c.doc_sha256 == res_b.doc_sha256 for c in res_b.chunks))
+
+    def test_parsed_chunk_backward_compatibility(self):
+        legacy = ParsedChunk(
+            chunk_id="raw_rf",
+            paper_title="Legacy Title",
+            section="Results & Findings",
+            page_number=1,
+            text="Legacy payload",
+        )
+        self.assertEqual(legacy.doc_sha256, "")
+        self.assertFalse(legacy.is_table)
 
 
 if __name__ == "__main__":
