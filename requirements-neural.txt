@@ -1,0 +1,14 @@
+# Optional neural dense retrieval dependencies (CPU-only ONNX Runtime; no PyTorch/CUDA).
+# Lexical-only users can continue using requirements.txt without installing these packages.
+#
+# Validated Milestone 5C runtime and model artifact:
+# - Model alias:     BAAI/bge-small-en-v1.5
+# - Artifact repo:   Qdrant/bge-small-en-v1.5-onnx-Q
+# - Snapshot SHA:    aa8f8b060edb00e03bfdd08813a2949946c8ba55
+# - Model file:      model_optimized.onnx (fp16, ONNX O2 graph-optimized; float32 vectors)
+# - Dimension:       384 (L2-normalized)
+# - Max sequence:    512 tokens (including [CLS] and [SEP])
+# - Validated env:   onnxruntime==1.32.0 (CPUExecutionProvider), tokenizers==0.23.3, numpy==2.4.6
+
+-r requirements.txt
+fastembed==0.10.0
