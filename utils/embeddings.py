@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import hashlib
 import importlib.metadata as importlib_metadata
 import os
 from pathlib import Path
@@ -119,6 +120,17 @@ class BaseTextEmbedder(ABC):
     def get_metadata(self) -> Dict[str, Any]:
         """Return model artifact metadata, runtime configuration, and initialization state."""
 
+    def get_artifact_fingerprint(self) -> str:
+        """
+        Return a deterministic fingerprint identifying the resolved model and
+        tokenizer artifacts for passage cache keying.
+        """
+        cfg = self.config
+        return (
+            f"meta:{cfg.model_name}:{cfg.hf_repo}@{cfg.revision}:"
+            f"{cfg.model_file}:{cfg.precision}:{cfg.embedding_dim}"
+        )
+
 
 def _safe_dist_version(dist_name: str) -> Optional[str]:
     try:
@@ -187,7 +199,70 @@ class FastEmbedTextEmbedder(BaseTextEmbedder):
         self._tokenizer_factory = _tokenizer_factory
         self._model: Any = None
         self._tokenizer: Any = None
+        self._artifact_fingerprint: Optional[str] = None
+        self._artifact_fingerprint_dir: Optional[Path] = None
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def get_artifact_fingerprint(self) -> str:
+        """
+        Compute once and memoize a deterministic fingerprint incorporating the
+        actual resolved/loaded `.onnx` model file and `tokenizer.json` SHA-256
+        digests (without initializing ONNX on warm cache hits).
+        """
+        if self._artifact_fingerprint is not None:
+            return self._artifact_fingerprint
+
+        with self._lock:
+            if self._artifact_fingerprint is not None:
+                return self._artifact_fingerprint
+
+            snap_dir: Optional[Path] = None
+            model_file = self._config.model_file
+
+            if self._model is not None:
+                inner = getattr(self._model, "model", None)
+                inner_dir = getattr(inner, "_model_dir", None)
+                if inner_dir:
+                    cand = Path(inner_dir)
+                    if cand.is_dir():
+                        snap_dir = cand
+                desc = getattr(inner, "model_description", None)
+                desc_file = getattr(desc, "model_file", None)
+                if desc_file:
+                    model_file = str(desc_file)
+
+            if snap_dir is None:
+                try:
+                    snap_dir = self._resolve_snapshot_dir(require_model_file=True)
+                except MissingModelCacheError:
+                    if self._model_factory is None and self._config.local_files_only:
+                        raise
+                    snap_dir = None
+
+            if snap_dir is not None:
+                onnx_path = snap_dir / model_file
+                tok_path = snap_dir / "tokenizer.json"
+                if onnx_path.is_file() and tok_path.is_file():
+                    onnx_sha = self._sha256_file(onnx_path)
+                    tok_sha = self._sha256_file(tok_path)
+                    self._artifact_fingerprint_dir = snap_dir.resolve()
+                    self._artifact_fingerprint = (
+                        f"files:{self._config.hf_repo}:{snap_dir.name}:"
+                        f"onnx={onnx_sha}:tok={tok_sha}"
+                    )
+                    return self._artifact_fingerprint
+
+            self._artifact_fingerprint_dir = None
+            self._artifact_fingerprint = super().get_artifact_fingerprint()
+            return self._artifact_fingerprint
 
     @property
     def config(self) -> EmbeddingModelConfig:
@@ -303,6 +378,9 @@ class FastEmbedTextEmbedder(BaseTextEmbedder):
                         f"Failed to initialize custom embedding model: {exc}"
                     ) from exc
                 self._model = model
+                inner_dir = getattr(getattr(model, "model", None), "_model_dir", None)
+                if inner_dir and Path(inner_dir).resolve() != self._artifact_fingerprint_dir:
+                    self._artifact_fingerprint = None
                 return self._model
 
             if self._config.local_files_only:
@@ -325,6 +403,9 @@ class FastEmbedTextEmbedder(BaseTextEmbedder):
                 ) from exc
 
             self._model = model
+            inner_dir = getattr(getattr(model, "model", None), "_model_dir", None)
+            if inner_dir and Path(inner_dir).resolve() != self._artifact_fingerprint_dir:
+                self._artifact_fingerprint = None
             return self._model
 
     def _prepare_query_text(
