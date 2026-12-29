@@ -415,16 +415,25 @@ def build_corpus_index(
     overlap_chars: int = 150,
     parser_fn=None,
     exclude_references: bool = True,
+    retriever_type: str = "lexical",
+    dense_embedder: Any = None,
+    dense_window_config: Any = None,
+    dense_cache: Any = None,
 ) -> Tuple[
     List[ParsedChunk],
     Dict[int, ChunkMeta],
-    HybridChunkRetriever,
+    Any,
     Dict[str, Any],
 ]:
     """
     Parses corpus documents in manifest order, builds a collision-safe sidecar
-    registry keyed by `id(chunk)`, and constructs one `HybridChunkRetriever`.
+    registry keyed by `id(chunk)`, and constructs the requested retriever
+    (`HybridChunkRetriever` for `'lexical'` or `DenseChunkRetriever` for `'dense'`).
     """
+    if retriever_type not in ("lexical", "dense"):
+        raise ValueError(
+            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical' or 'dense'."
+        )
     if parser_fn is None:
         parser_fn = parse_pdf_to_chunks
     all_chunks: List[ParsedChunk] = []
@@ -459,7 +468,20 @@ def build_corpus_index(
     pdf_parse_total_ms = (time.perf_counter() - t_parse_start) * 1000.0
 
     t_idx = time.perf_counter()
-    retriever = HybridChunkRetriever(all_chunks, exclude_references=exclude_references)
+    if retriever_type == "dense":
+        from utils.dense_retriever import DenseChunkRetriever
+
+        retriever = DenseChunkRetriever(
+            all_chunks,
+            embedder=dense_embedder,
+            window_config=dense_window_config,
+            embedding_cache=dense_cache,
+            exclude_references=exclude_references,
+        )
+    else:
+        retriever = HybridChunkRetriever(
+            all_chunks, exclude_references=exclude_references
+        )
     index_build_ms = (time.perf_counter() - t_idx) * 1000.0
 
     eligible_chunk_ids = {id(chunk) for chunk in retriever.chunks}
@@ -472,7 +494,8 @@ def build_corpus_index(
         else:
             excluded_counts_per_doc[meta.document_id] += 1
 
-    timing_and_counts = {
+    timing_and_counts: Dict[str, Any] = {
+        "retriever_type": retriever_type,
         "pdf_parse_total_ms": pdf_parse_total_ms,
         "pdf_parse_per_doc_ms": parse_per_doc_ms,
         "index_build_ms": index_build_ms,
@@ -485,6 +508,8 @@ def build_corpus_index(
         "indexed_chunks_per_doc": indexed_counts_per_doc,
         "excluded_chunks_per_doc": excluded_counts_per_doc,
     }
+    if retriever_type == "dense" and hasattr(retriever, "get_index_stats"):
+        timing_and_counts["dense_stats"] = retriever.get_index_stats()
     return all_chunks, sidecar_by_id, retriever, timing_and_counts
 
 
@@ -1083,10 +1108,18 @@ def _collect_git_metadata() -> Dict[str, Any]:
     branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
     status_raw = _run_git(["status", "--short"])
     status_lines = [line for line in (status_raw or "").splitlines() if line.strip()]
+    is_dirty = len(status_lines) > 0
     return {
         "commit_sha": sha,
+        "commit_sha_note": (
+            "Reflects pre-edit HEAD base commit; working tree has uncommitted changes."
+            if is_dirty
+            else "Clean HEAD commit."
+        ),
         "branch": branch,
-        "is_dirty": len(status_lines) > 0,
+        "is_dirty": is_dirty,
+        "git_dirty": is_dirty,
+        "modified_files": status_lines,
         "status_short": status_lines,
     }
 
@@ -1099,6 +1132,10 @@ def _collect_runtime_metadata() -> Dict[str, Any]:
         "pydantic",
         "google-genai",
         "streamlit",
+        "fastembed",
+        "onnxruntime",
+        "tokenizers",
+        "huggingface-hub",
     ]
     versions: Dict[str, Optional[str]] = {}
     for name in pkg_names:
@@ -1115,6 +1152,18 @@ def _collect_runtime_metadata() -> Dict[str, Any]:
     }
 
 
+def _resolve_dense_query_instruction_flag(mode: str) -> Optional[bool]:
+    if mode == "default":
+        return None
+    if mode == "enabled":
+        return True
+    if mode == "disabled":
+        return False
+    raise ValueError(
+        f"Invalid dense_query_instruction {mode!r}; expected 'default', 'enabled', or 'disabled'."
+    )
+
+
 def run_retrieval_evaluation(
     *,
     split: str = "dev",
@@ -1125,12 +1174,34 @@ def run_retrieval_evaluation(
     max_chunk_chars: int = 1800,
     overlap_chars: int = 150,
     exclude_references: bool = True,
+    retriever_type: str = "lexical",
+    dense_query_instruction: str = "default",
     include_ungated_diagnostics: bool = False,
+    dense_embedder: Any = None,
+    dense_window_config: Any = None,
+    dense_cache: Any = None,
+    parser_fn=None,
 ) -> Dict[str, Any]:
     """
-    Runs end-to-end verification, corpus parsing/indexing, gated retrieval timing,
-    metric aggregation, prefix consistency check, and optional ungated diagnostics.
+    Runs end-to-end verification, corpus parsing/indexing, retrieval timing,
+    metric aggregation, prefix consistency check, and optional diagnostics.
     """
+    if retriever_type not in ("lexical", "dense"):
+        raise ValueError(
+            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical' or 'dense'."
+        )
+    if dense_query_instruction not in ("default", "enabled", "disabled"):
+        raise ValueError(
+            f"Invalid dense_query_instruction {dense_query_instruction!r}; "
+            f"expected 'default', 'enabled', or 'disabled'."
+        )
+    if retriever_type == "lexical" and dense_query_instruction != "default":
+        raise ValueError(
+            "dense_query_instruction ('enabled'/'disabled') is only valid with retriever_type='dense'."
+        )
+
+    dense_qi_override = _resolve_dense_query_instruction_flag(dense_query_instruction)
+
     k_values = tuple(sorted({int(k) for k in top_k_values}))
     if not k_values or any(k <= 0 for k in k_values):
         raise ValueError(f"top_k values must be positive integers; got {top_k_values}")
@@ -1147,7 +1218,12 @@ def run_retrieval_evaluation(
         verified_docs,
         max_chunk_chars=max_chunk_chars,
         overlap_chars=overlap_chars,
+        parser_fn=parser_fn,
         exclude_references=exclude_references,
+        retriever_type=retriever_type,
+        dense_embedder=dense_embedder,
+        dense_window_config=dense_window_config,
+        dense_cache=dense_cache,
     )
 
     parser_ceiling = compute_parser_evidence_ceiling(questions, sidecar_by_id)
@@ -1169,16 +1245,19 @@ def run_retrieval_evaluation(
         if ev["evidence_id"] not in parser_missing_ids
     ]
 
-    # 1. Production gated retrieval pass: ONLY measure pure retriever.retrieve() latency
+    # 1. Primary uninstrumented retrieve() timing pass
     latencies_by_k: Dict[int, List[float]] = {k: [] for k in k_values}
     raw_hits_by_qid: Dict[str, Dict[int, List[Tuple[ParsedChunk, float]]]] = {}
+    retrieve_kwargs: Dict[str, Any] = {}
+    if retriever_type == "dense":
+        retrieve_kwargs["use_query_instruction"] = dense_qi_override
 
     for q in questions:
         qid = q["question_id"]
         raw_hits_by_qid[qid] = {}
         for k in k_values:
             t0 = time.perf_counter()
-            hits_k = retriever.retrieve(q["question"], top_k=k)
+            hits_k = retriever.retrieve(q["question"], top_k=k, **retrieve_kwargs)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             latencies_by_k[k].append(elapsed_ms)
             raw_hits_by_qid[qid][k] = hits_k
@@ -1213,6 +1292,75 @@ def run_retrieval_evaluation(
 
     eval_matching_ms = (time.perf_counter() - t_eval_start) * 1000.0
 
+    # 2b. Separate non-timed dense winning-window diagnostic pass & component breakdown
+    dense_diag_summary: Optional[Dict[str, Any]] = None
+    if retriever_type == "dense" and hasattr(retriever, "retrieve_with_diagnostics"):
+        max_k = max(k_values)
+        query_embed_latencies: List[float] = []
+        sim_rank_latencies: List[float] = []
+        parity_mismatches: List[str] = []
+
+        for idx, q in enumerate(questions):
+            qid = q["question_id"]
+            diag_hits = retriever.retrieve_with_diagnostics(
+                q["question"], top_k=max_k, use_query_instruction=dense_qi_override
+            )
+            primary_hits = raw_hits_by_qid[qid][max_k]
+            if len(diag_hits) != len(primary_hits) or any(
+                id(dh.chunk) != id(ph[0])
+                or not math.isclose(float(dh.score), float(ph[1]), rel_tol=0.0, abs_tol=1e-12)
+                for dh, ph in zip(diag_hits, primary_hits)
+            ):
+                parity_mismatches.append(qid)
+
+            per_question_records[idx]["dense_winning_windows"] = [
+                {
+                    "rank": r_idx + 1,
+                    "document_id": sidecar_by_id[id(dh.chunk)].document_id,
+                    "pdf_page": int(dh.chunk.page_number),
+                    "chunk_id": dh.chunk.chunk_id,
+                    "score": float(dh.score),
+                    "best_window_id": dh.best_window_id,
+                    "best_window_index": dh.best_window_index,
+                    "best_window_token_count": dh.best_window_token_count,
+                    "best_window_preview": dh.best_window_text[:200],
+                }
+                for r_idx, dh in enumerate(diag_hits)
+            ]
+
+            # Warm component timing breakdown outside primary retrieve() loop
+            if getattr(retriever, "window_matrix", None) is not None and retriever.window_matrix.shape[0] > 0 and q["question"].strip():
+                tq0 = time.perf_counter()
+                q_vec = retriever.embedder.embed_query(
+                    q["question"], use_query_instruction=dense_qi_override
+                )
+                tq_ms = (time.perf_counter() - tq0) * 1000.0
+                query_embed_latencies.append(tq_ms)
+
+                ts0 = time.perf_counter()
+                raw_scores = retriever.window_matrix @ np.asarray(q_vec, dtype=np.float32)
+                clipped = np.clip(raw_scores, -1.0, 1.0)
+                n_p = len(retriever.chunks)
+                p_scores = np.full(n_p, -np.inf, dtype=np.float64)
+                for w_pos in range(len(retriever.windows)):
+                    p_idx = int(retriever.window_parent_indices[w_pos])
+                    sc = float(clipped[w_pos])
+                    if sc > p_scores[p_idx]:
+                        p_scores[p_idx] = sc
+                _ = np.argsort(-p_scores, kind="stable")[:max_k]
+                ts_ms = (time.perf_counter() - ts0) * 1000.0
+                sim_rank_latencies.append(ts_ms)
+
+        if parity_mismatches:
+            raise AssertionError(
+                f"Parity failure between retrieve() and retrieve_with_diagnostics() for: {parity_mismatches}"
+            )
+        dense_diag_summary = {
+            "diagnostics_parity_verified": True,
+            "warm_query_embedding_ms": _latency_summary(query_embed_latencies),
+            "similarity_and_ranking_ms": _latency_summary(sim_rank_latencies),
+        }
+
     # 3. Aggregate metrics & per-category breakdown
     aggregate_by_k: Dict[str, Any] = {}
     for k in k_values:
@@ -1238,10 +1386,10 @@ def run_retrieval_evaluation(
             "by_category": by_cat,
         }
 
-    # 4. Optional diagnostic ungated retrieval pass (completely separated from baseline)
+    # 4. Optional diagnostic ungated retrieval pass (lexical-only concept)
     ungated_diagnostics: Optional[Dict[str, Any]] = None
     ungated_elapsed_ms: Optional[float] = None
-    if include_ungated_diagnostics:
+    if include_ungated_diagnostics and retriever_type == "lexical":
         t_ung = time.perf_counter()
         max_k = max(k_values)
         cohort_scores: Dict[str, List[float]] = {
@@ -1282,31 +1430,43 @@ def run_retrieval_evaluation(
             },
         }
 
-    return {
-        "schema_version": "1.0",
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "git": _collect_git_metadata(),
-        "runtime_env": _collect_runtime_metadata(),
-        "dataset": {
-            "path": str(ds_path),
-            "dataset_version": dataset["dataset_version"],
-            "split": dataset["split"],
-            "sha256": dataset_sha,
-            "question_count": len(questions),
-        },
-        "corpus_hashes": {
-            doc_id: {
-                "path": info["path"],
-                "sha256": info["verified_sha256"],
-                "pages": info["verified_pages"],
-                "verified": info["verified"],
-                "chunks": corpus_info["chunks_per_doc"][doc_id],
-                "indexed_chunks": corpus_info["indexed_chunks_per_doc"][doc_id],
-                "excluded_references_chunks": corpus_info["excluded_chunks_per_doc"][doc_id],
-            }
-            for doc_id, info in verified_docs.items()
-        },
-        "retrieval_config": {
+    # Build retriever_config accurately for lexical vs dense
+    first_k = k_values[0]
+    first_query_cold_ms = latencies_by_k[first_k][0] if latencies_by_k[first_k] else None
+    warm_latencies_by_k: Dict[str, Any] = {}
+    for k in k_values:
+        lats = latencies_by_k[k]
+        # First call of k_values[0] (index 0) is cold-start; subsequent calls are warm
+        warm_slice = lats[1:] if (k == first_k and len(lats) > 1) else list(lats)
+        warm_latencies_by_k[f"@{k}"] = _latency_summary(warm_slice)
+
+    if retriever_type == "dense":
+        dstats = corpus_info.get("dense_stats", {})
+        resolved_qi = (
+            dstats.get("default_use_query_instruction", True)
+            if dense_qi_override is None
+            else bool(dense_qi_override)
+        )
+        retrieval_config: Dict[str, Any] = {
+            "retriever_type": "dense",
+            "retriever_class": "DenseChunkRetriever",
+            "parser_function": "parse_pdf_to_chunks",
+            "max_chunk_chars": max_chunk_chars,
+            "overlap_chars": overlap_chars,
+            "exclude_references": corpus_info["exclude_references"],
+            "total_parsed_chunks": corpus_info["total_parsed_chunks"],
+            "indexed_chunks": corpus_info["indexed_chunks"],
+            "excluded_references_chunks": corpus_info["excluded_references_chunks"],
+            "dense_query_instruction_mode": dense_query_instruction,
+            "use_query_instruction_effective": resolved_qi,
+            "min_score": None,
+            "top_k_values": list(k_values),
+            "anchor_match_mode": anchor_match_mode,
+            "dense_stats": dstats,
+        }
+    else:
+        retrieval_config = {
+            "retriever_type": "lexical",
             "retriever_class": "HybridChunkRetriever",
             "parser_function": "parse_pdf_to_chunks",
             "max_chunk_chars": max_chunk_chars,
@@ -1329,21 +1489,63 @@ def run_retrieval_evaluation(
             "min_tfidf": 0.04,
             "top_k_values": list(k_values),
             "anchor_match_mode": anchor_match_mode,
+        }
+
+    timing_block: Dict[str, Any] = {
+        "corpus_verify_ms": verify_ms,
+        "pdf_parse_total_ms": corpus_info["pdf_parse_total_ms"],
+        "pdf_parse_per_doc_ms": corpus_info["pdf_parse_per_doc_ms"],
+        "index_build_ms": corpus_info["index_build_ms"],
+        "evaluation_matching_ms": eval_matching_ms,
+        "first_query_cold_ms": first_query_cold_ms,
+        "query_latency_ms": {
+            f"@{k}": _latency_summary(latencies_by_k[k]) for k in k_values
         },
+        "warm_query_latency_ms": warm_latencies_by_k,
+        "ungated_diagnostics_ms": ungated_elapsed_ms,
+        "timing_methodology": (
+            "Primary latencies time uninstrumented retriever.retrieve() calls per question "
+            "and cutoff; first_query_cold_ms records the initial call (which triggers lazy "
+            "ONNX load in dense mode), while warm_query_latency_ms excludes that cold call. "
+            "Evaluation matching and dense component diagnostics run in separate post-passes."
+        ),
+    }
+    if retriever_type == "dense":
+        dstats = corpus_info.get("dense_stats", {})
+        timing_block["window_generation_ms"] = dstats.get("window_generation_ms")
+        timing_block["cache_lookup_ms"] = dstats.get("cache_lookup_ms")
+        if dense_diag_summary is not None:
+            timing_block["dense_component_breakdown"] = dense_diag_summary
+
+    return {
+        "schema_version": "1.1",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "git": _collect_git_metadata(),
+        "runtime_env": _collect_runtime_metadata(),
+        "dataset": {
+            "path": str(ds_path),
+            "dataset_version": dataset["dataset_version"],
+            "split": dataset["split"],
+            "sha256": dataset_sha,
+            "question_count": len(questions),
+        },
+        "corpus_hashes": {
+            doc_id: {
+                "path": info["path"],
+                "sha256": info["verified_sha256"],
+                "pages": info["verified_pages"],
+                "verified": info["verified"],
+                "chunks": corpus_info["chunks_per_doc"][doc_id],
+                "indexed_chunks": corpus_info["indexed_chunks_per_doc"][doc_id],
+                "excluded_references_chunks": corpus_info["excluded_chunks_per_doc"][doc_id],
+            }
+            for doc_id, info in verified_docs.items()
+        },
+        "retrieval_config": retrieval_config,
         "parser_evidence_ceiling": parser_ceiling,
         "filtered_corpus_evidence_ceiling": filtered_ceiling,
         "removed_by_filter_evidence": removed_by_filter_evidence,
-        "timing_ms": {
-            "corpus_verify_ms": verify_ms,
-            "pdf_parse_total_ms": corpus_info["pdf_parse_total_ms"],
-            "pdf_parse_per_doc_ms": corpus_info["pdf_parse_per_doc_ms"],
-            "index_build_ms": corpus_info["index_build_ms"],
-            "evaluation_matching_ms": eval_matching_ms,
-            "query_latency_ms": {
-                f"@{k}": _latency_summary(latencies_by_k[k]) for k in k_values
-            },
-            "ungated_diagnostics_ms": ungated_elapsed_ms,
-        },
+        "timing_ms": timing_block,
         "invariants": {
             "checked_top6_vs_top10_prefix": has_6_and_10,
             "top6_equals_top10_prefix_all": (
@@ -1394,10 +1596,22 @@ def save_report_json(
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         sha = (report["git"].get("commit_sha") or "nogit")[:7]
         split = report["dataset"]["split"]
-        candidate = out_dir / f"{split}_{ts}_{sha}.json"
+        rcfg = report.get("retrieval_config", {})
+        rtype = rcfg.get("retriever_type", "lexical")
+        if rtype == "dense":
+            qi_mode = rcfg.get("dense_query_instruction_mode", "default")
+            slug_map = {
+                "enabled": "dense_prefixed",
+                "disabled": "dense_unprefixed",
+                "default": "dense_default",
+            }
+            mode_slug = slug_map.get(qi_mode, f"dense_{qi_mode}")
+        else:
+            mode_slug = "lexical"
+        candidate = out_dir / f"{split}_{ts}_{sha}_{mode_slug}.json"
         counter = 1
         while candidate.exists():
-            candidate = out_dir / f"{split}_{ts}_{sha}_{counter}.json"
+            candidate = out_dir / f"{split}_{ts}_{sha}_{mode_slug}_{counter}.json"
             counter += 1
         target = candidate
 
@@ -1426,11 +1640,30 @@ def format_console_report(report: Dict[str, Any]) -> str:
 
     rcfg = report["retrieval_config"]
     lines.append(
+        f"Retriever: {rcfg.get('retriever_class')} (type={rcfg.get('retriever_type', 'lexical')})"
+        + (
+            f" | query_instruction={rcfg.get('use_query_instruction_effective')} "
+            f"(mode={rcfg.get('dense_query_instruction_mode')})"
+            if rcfg.get("retriever_type") == "dense"
+            else ""
+        )
+    )
+    lines.append(
         f"\nIndex coverage (exclude_references={rcfg.get('exclude_references', True)}): "
         f"parsed={rcfg.get('total_parsed_chunks')}, "
         f"indexed={rcfg.get('indexed_chunks')}, "
         f"excluded_references={rcfg.get('excluded_references_chunks')}"
     )
+    if rcfg.get("retriever_type") == "dense" and rcfg.get("dense_stats"):
+        ds_info = rcfg["dense_stats"]
+        cs = ds_info.get("cache_stats", {})
+        lines.append(
+            f"Dense index: windows={ds_info.get('total_windows')} "
+            f"(prose={ds_info.get('prose_windows')}, table={ds_info.get('table_windows')}) | "
+            f"matrix={ds_info.get('matrix_shape')} {ds_info.get('matrix_dtype')} | "
+            f"cache_hits={cs.get('hits')}/{ds_info.get('total_windows')}, "
+            f"inference_calls={cs.get('inference_calls')}"
+        )
 
     ceil = report["parser_evidence_ceiling"]
     lines.append("\n--- Parser Evidence Coverage Ceiling (Pre-Ranking) ---")
@@ -1546,6 +1779,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-chunk-chars", type=int, default=1800)
     parser.add_argument("--overlap-chars", type=int, default=150)
     parser.add_argument(
+        "--retriever",
+        choices=("lexical", "dense"),
+        default="lexical",
+        help="Retriever implementation to evaluate (default: lexical)",
+    )
+    parser.add_argument(
+        "--dense-query-instruction",
+        choices=("default", "enabled", "disabled"),
+        default="default",
+        help="Dense query instruction mode (default: configured default; only for --retriever dense)",
+    )
+    parser.add_argument(
         "--no-exclude-references",
         dest="exclude_references",
         action="store_false",
@@ -1586,6 +1831,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result = runner.run(suite)
         return 0 if result.wasSuccessful() else 1
 
+    if args.retriever == "lexical" and args.dense_query_instruction != "default":
+        parser.error("--dense-query-instruction can only be used with --retriever dense")
+
     report = run_retrieval_evaluation(
         split=args.split,
         dataset_path=args.dataset,
@@ -1595,6 +1843,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_chunk_chars=args.max_chunk_chars,
         overlap_chars=args.overlap_chars,
         exclude_references=args.exclude_references,
+        retriever_type=args.retriever,
+        dense_query_instruction=args.dense_query_instruction,
         include_ungated_diagnostics=args.include_ungated_diagnostics,
     )
     print(format_console_report(report))

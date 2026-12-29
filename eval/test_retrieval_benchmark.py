@@ -30,6 +30,7 @@ from eval.retrieval_benchmark import (
     check_topk_prefix_consistency,
     compute_parser_evidence_ceiling,
     evaluate_hits_for_question,
+    main as evaluator_main,
     normalize_for_eval,
     resolve_hit_meta,
     run_retrieval_evaluation,
@@ -599,6 +600,204 @@ class TestCentralizedReferencesFiltering(unittest.TestCase):
             self.assertEqual(meta.document_id, "docA")
             self.assertEqual(meta.pdf_page, 13)
             self.assertEqual(meta.section, "Appendix")
+
+
+class TestDenseEvaluatorExtension(unittest.TestCase):
+    def test_dense_selection_query_instruction_modes_denominators_and_cli_validation(self):
+        from utils.embedding_cache import PassageEmbeddingCache
+        from utils.embedding_windows import WindowConfig
+        from utils.embeddings import BaseTextEmbedder, EmbeddingModelConfig
+        import numpy as np
+
+        class _SyntheticMockEmbedder(BaseTextEmbedder):
+            def __init__(self):
+                self._cfg = EmbeddingModelConfig(
+                    model_name="mock-dense",
+                    hf_repo="mock/dense",
+                    revision="mock-rev",
+                    model_file="mock.onnx",
+                    precision="fp32",
+                    embedding_dim=4,
+                    max_tokens=64,
+                    query_instruction="QPREFIX: ",
+                    use_query_instruction=True,
+                    cache_dir=Path("/tmp/mock-eval-cache"),
+                )
+                self.query_inputs = []
+
+            @property
+            def config(self):
+                return self._cfg
+
+            def count_tokens(self, text: str, *, is_query: bool = False, use_query_instruction=None) -> int:
+                return len(text.split()) + 2 + (2 if is_query else 0)
+
+            def _unit(self, arr):
+                v = np.asarray(arr, dtype=np.float32)
+                return (v / np.linalg.norm(v)).astype(np.float32)
+
+            def embed_query(self, text: str, *, use_query_instruction=None) -> np.ndarray:
+                apply_p = self._cfg.use_query_instruction if use_query_instruction is None else bool(use_query_instruction)
+                prep = f"{self._cfg.query_instruction}{text.strip()}" if apply_p else text.strip()
+                self.query_inputs.append(prep)
+                if "QPREFIX:" in prep:
+                    return self._unit([1.0, 0.0, 0.0, 0.0])
+                return self._unit([0.0, 1.0, 0.0, 0.0])
+
+            def embed_passages(self, texts, batch_size=None) -> np.ndarray:
+                rows = []
+                for t in texts:
+                    if "alpha" in t.lower():
+                        rows.append(self._unit([1.0, 0.2, 0.0, 0.0]))
+                    else:
+                        rows.append(self._unit([0.2, 1.0, 0.0, 0.0]))
+                return np.stack(rows, axis=0) if rows else np.empty((0, 4), dtype=np.float32)
+
+            def get_metadata(self):
+                return {"model_name": self._cfg.model_name}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf_path = root / "doc1.pdf"
+            doc = pymupdf.open()
+            for i in range(2):
+                p = doc.new_page()
+                p.insert_text((72, 72), f"Page {i + 1}")
+            doc.save(str(pdf_path))
+            doc.close()
+
+            sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "documents": [
+                        {"document_id": "doc1", "split": "dev", "path": str(pdf_path), "pages": 2, "sha256": sha}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            dataset_path = root / "dataset.json"
+            dataset_path.write_text(
+                json.dumps({
+                    "dataset_version": "dense-test-v1",
+                    "split": "dev",
+                    "corpus_manifest": str(manifest_path),
+                    "questions": [
+                        {
+                            "question_id": "q1",
+                            "question": "What does alpha show?",
+                            "category": "direct_factual",
+                            "answerable": True,
+                            "unanswerable_type": None,
+                            "expected_answer": "Alpha score 99.1.",
+                            "gold_evidence": [_make_ev("ev1", "fg1", "doc1", 1, ["alpha 99.1"])],
+                            "absence_verification": None,
+                            "annotation_notes": [],
+                        },
+                        {
+                            "question_id": "u1",
+                            "question": "Unrelated cheese recipe?",
+                            "category": "unanswerable",
+                            "answerable": False,
+                            "unanswerable_type": "off_topic",
+                            "expected_answer": "Not found.",
+                            "gold_evidence": [],
+                            "absence_verification": "Not present.",
+                            "annotation_notes": [],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            chunks = [
+                ParsedChunk(chunk_id="doc1_p1_c1", paper_title="Doc 1", section="Results & Findings", page_number=1, text="First window alpha 99.1 result."),
+                ParsedChunk(chunk_id="doc1_p2_c1", paper_title="Doc 1", section="Methodology", page_number=2, text="Second window beta method."),
+            ]
+            synthetic_doc = ParsedDocument(paper_title="Doc 1", page_count=2, chunks=chunks)
+
+            # 1. Default lexical stays backwards compatible
+            lex_report = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=dataset_path,
+                manifest_path=manifest_path,
+                top_k_values=(6, 10),
+                parser_fn=lambda *a, **kw: synthetic_doc,
+            )
+            self.assertEqual(lex_report["retrieval_config"]["retriever_type"], "lexical")
+            self.assertEqual(lex_report["retrieval_config"]["retriever_class"], "HybridChunkRetriever")
+            self.assertIn("git_dirty", lex_report["git"])
+            self.assertIn("modified_files", lex_report["git"])
+            self.assertIn("commit_sha_note", lex_report["git"])
+
+            # 2. Dense prefixed vs unprefixed parent-level metrics & denominators preserved
+            emb = _SyntheticMockEmbedder()
+            wcfg = WindowConfig(direct_max_content_tokens=40, target_window_content_tokens=40, overlap_content_tokens=4)
+            cache = PassageEmbeddingCache(root / "emb_cache", enabled=True)
+
+            rep_pref = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=dataset_path,
+                manifest_path=manifest_path,
+                top_k_values=(6, 10),
+                retriever_type="dense",
+                dense_query_instruction="enabled",
+                dense_embedder=emb,
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                parser_fn=lambda *a, **kw: synthetic_doc,
+            )
+            self.assertEqual(rep_pref["retrieval_config"]["retriever_type"], "dense")
+            self.assertTrue(rep_pref["retrieval_config"]["use_query_instruction_effective"])
+            self.assertEqual(rep_pref["aggregate_metrics"]["@6"]["question_count"], 1)
+            self.assertEqual(rep_pref["parser_evidence_ceiling"]["answerable_questions"], 1)
+            self.assertEqual(rep_pref["aggregate_metrics"]["@6"]["strict_evidence_anchor_recall_macro"], 1.0)
+            self.assertTrue(rep_pref["invariants"]["top6_equals_top10_prefix_all"])
+            self.assertTrue(rep_pref["timing_ms"]["dense_component_breakdown"]["diagnostics_parity_verified"])
+            self.assertIn("dense_winning_windows", rep_pref["per_question"][0])
+            self.assertEqual(rep_pref["per_question"][0]["dense_winning_windows"][0]["chunk_id"], "doc1_p1_c1")
+
+            rep_unpref = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=dataset_path,
+                manifest_path=manifest_path,
+                top_k_values=(6, 10),
+                retriever_type="dense",
+                dense_query_instruction="disabled",
+                dense_embedder=emb,
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                parser_fn=lambda *a, **kw: synthetic_doc,
+            )
+            self.assertFalse(rep_unpref["retrieval_config"]["use_query_instruction_effective"])
+            # Unprefixed flips rank 1 toward "beta" doc1_p2_c1, halving MRR@6 (1.0 -> 0.5)
+            self.assertEqual(rep_unpref["per_question"][0]["dense_winning_windows"][0]["chunk_id"], "doc1_p2_c1")
+            self.assertAlmostEqual(rep_unpref["aggregate_metrics"]["@6"]["strict_evidence_mrr"], 0.5, places=6)
+            # Second run reused cached passages cleanly
+            self.assertEqual(rep_unpref["retrieval_config"]["dense_stats"]["cache_stats"]["hits"], 2)
+            self.assertEqual(rep_unpref["retrieval_config"]["dense_stats"]["cache_stats"]["inference_calls"], 0)
+
+            # Auto filename slugs distinguish configurations without touching ~/.cache/papertrail-ai
+            from unittest import mock
+
+            out_dir = root / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch("eval.retrieval_benchmark._default_external_artifact_dir", return_value=out_dir):
+                p_lex = save_report_json(lex_report)
+                p_pref = save_report_json(rep_pref)
+                p_unpref = save_report_json(rep_unpref)
+            self.assertTrue(p_lex.name.endswith("_lexical.json"))
+            self.assertTrue(p_pref.name.endswith("_dense_prefixed.json"))
+            self.assertTrue(p_unpref.name.endswith("_dense_unprefixed.json"))
+
+            # Invalid configurations rejected explicitly
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="bad")
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="lexical", dense_query_instruction="enabled")
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "bad"])
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "lexical", "--dense-query-instruction", "enabled"])
 
 
 if __name__ == "__main__":

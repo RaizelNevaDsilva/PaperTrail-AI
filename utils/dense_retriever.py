@@ -112,8 +112,11 @@ class DenseChunkRetriever:
         self.window_parent_indices: np.ndarray = np.empty((0,), dtype=np.int64)
         self.window_matrix: np.ndarray = np.empty((0, dim), dtype=np.float32)
         self._cache_result: Optional[PassageCacheResult] = None
+        self.window_build_ms: float = 0.0
+        self.cache_lookup_ms: float = 0.0
 
         if self.chunks:
+            t_win = time.perf_counter()
             self.windows = build_embedding_windows(
                 self.chunks, self.embedder, self.window_config
             )
@@ -122,13 +125,16 @@ class DenseChunkRetriever:
                 [parent_idx_by_obj[id(w.parent_chunk)] for w in self.windows],
                 dtype=np.int64,
             )
+            self.window_build_ms = (time.perf_counter() - t_win) * 1000.0
 
+            t_cache = time.perf_counter()
             cache_res = self.cache.embed_texts(
                 [w.text for w in self.windows],
                 self.embedder,
                 window_config=self.window_config,
                 batch_size=batch_size,
             )
+            self.cache_lookup_ms = (time.perf_counter() - t_cache) * 1000.0
             self._cache_result = cache_res
             mat = self._validate_matrix(cache_res.embeddings, len(self.windows), dim)
             self.window_matrix = np.ascontiguousarray(mat, dtype=np.float32)
@@ -316,6 +322,8 @@ class DenseChunkRetriever:
             "prose_windows": sum(1 for w in self.windows if not w.is_table),
             "table_windows": sum(1 for w in self.windows if w.is_table),
             "cache_stats": cache_stats,
+            "window_generation_ms": self.window_build_ms,
+            "cache_lookup_ms": self.cache_lookup_ms,
             "index_build_ms": self.index_build_ms,
             "matrix_shape": list(self.window_matrix.shape),
             "matrix_dtype": str(self.window_matrix.dtype),
