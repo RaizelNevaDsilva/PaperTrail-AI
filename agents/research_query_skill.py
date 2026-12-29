@@ -148,6 +148,74 @@ class HybridChunkRetriever:
             return np.zeros_like(arr)
         return (arr - min_v) / (max_v - min_v)
 
+    def retrieve_bm25(
+        self,
+        query: str,
+        top_k: Optional[int] = None,
+    ) -> List[Tuple[ParsedChunk, float]]:
+        """
+        Return positive-scoring BM25Okapi matches (`score > 0.0`) sorted
+        descending with deterministic lower-index tie-breaking.
+
+        Excludes zero or negative BM25 scores without applying `min_overlap` /
+        `min_tfidf` gating so hybrid RRF fusion never drops weak partial matches
+        or dense-only candidates. Does not alter `retrieve()` behavior.
+        """
+        if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1):
+            raise ValueError(f"top_k must be a positive integer or None, got {top_k!r}.")
+        if not self.chunks or self._bm25 is None:
+            return []
+        q_tokens = _tokenize(query)
+        if not q_tokens:
+            return []
+
+        bm25_raw = np.array(self._bm25.get_scores(q_tokens), dtype=np.float64)
+        order = np.argsort(-bm25_raw, kind="stable")
+        results: List[Tuple[ParsedChunk, float]] = []
+        for raw_idx in order:
+            idx = int(raw_idx)
+            score = float(bm25_raw[idx])
+            if score <= 0.0:
+                continue
+            results.append((self.chunks[idx], score))
+            if top_k is not None and len(results) >= top_k:
+                break
+        return results
+
+    def retrieve_tfidf(
+        self,
+        query: str,
+        top_k: Optional[int] = None,
+    ) -> List[Tuple[ParsedChunk, float]]:
+        """
+        Return positive-scoring L2-normalized TF-IDF cosine matches (`score > 0.0`)
+        sorted descending with deterministic lower-index tie-breaking.
+
+        Excludes zero matches without applying `min_overlap` / `min_tfidf` gating
+        so hybrid RRF fusion can combine partial lexical signals alongside dense
+        retrieval. Does not alter `retrieve()` behavior.
+        """
+        if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1):
+            raise ValueError(f"top_k must be a positive integer or None, got {top_k!r}.")
+        if not self.chunks:
+            return []
+        q_tokens = _tokenize(query)
+        if not q_tokens:
+            return []
+
+        tfidf_raw = self._query_tfidf_scores(q_tokens)
+        order = np.argsort(-tfidf_raw, kind="stable")
+        results: List[Tuple[ParsedChunk, float]] = []
+        for raw_idx in order:
+            idx = int(raw_idx)
+            score = float(tfidf_raw[idx])
+            if score <= 0.0:
+                continue
+            results.append((self.chunks[idx], score))
+            if top_k is not None and len(results) >= top_k:
+                break
+        return results
+
     def retrieve(
         self,
         query: str,
