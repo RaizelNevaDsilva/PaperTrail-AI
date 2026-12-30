@@ -338,6 +338,36 @@ class LexicalDenseHybridRetriever:
         fused.sort(key=lambda hit: (-hit.score, hit.parent_index))
         return fused
 
+    def retrieve_candidate_pool(
+        self,
+        query: str,
+        *,
+        use_query_instruction: Optional[bool] = None,
+    ) -> List[HybridRetrievalHit]:
+        """
+        Return the complete Weighted RRF-sorted union of active signal candidates
+        prior to top-k truncation (up to `len(active_signals) * candidate_depth`).
+        Returns `[]` immediately on empty/whitespace queries or empty corpora
+        without triggering lazy neural model initialization.
+        """
+        if not isinstance(query, str):
+            raise ValueError(f"Query must be a str, got {type(query).__name__}.")
+        if not query.strip():
+            return []
+        if not self.chunks:
+            return []
+
+        eff_depth = min(self.candidate_depth, len(self.chunks))
+        eff_qi = (
+            self.use_query_instruction
+            if use_query_instruction is None
+            else bool(use_query_instruction)
+        )
+        bm25_cands, tfidf_cands, dense_cands = self._collect_signal_candidates(
+            query, eff_depth, eff_qi
+        )
+        return self._fuse_weighted_rrf(bm25_cands, tfidf_cands, dense_cands)
+
     def retrieve_with_diagnostics(
         self,
         query: str,
@@ -355,23 +385,9 @@ class LexicalDenseHybridRetriever:
                 f"top_k ({k}) exceeds configured candidate_depth ({self.candidate_depth}). "
                 f"Initialize LexicalDenseHybridRetriever with candidate_depth >= {k}."
             )
-        if not isinstance(query, str):
-            raise ValueError(f"Query must be a str, got {type(query).__name__}.")
-        if not query.strip():
-            return []
-        if not self.chunks:
-            return []
-
-        eff_depth = min(self.candidate_depth, len(self.chunks))
-        eff_qi = (
-            self.use_query_instruction
-            if use_query_instruction is None
-            else bool(use_query_instruction)
+        fused = self.retrieve_candidate_pool(
+            query, use_query_instruction=use_query_instruction
         )
-        bm25_cands, tfidf_cands, dense_cands = self._collect_signal_candidates(
-            query, eff_depth, eff_qi
-        )
-        fused = self._fuse_weighted_rrf(bm25_cands, tfidf_cands, dense_cands)
         return fused[:k]
 
     def retrieve(

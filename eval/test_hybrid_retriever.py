@@ -443,6 +443,44 @@ class TestLexicalDenseHybridRetriever(unittest.TestCase):
         with self.assertRaises(ModelInitializationError):
             h_fail_init.retrieve("empirical")
 
+    def test_retrieve_candidate_pool_returns_full_union_without_truncation(self):
+        # candidate_depth=2 across 3 active signals -> union has 5 unique parents (> candidate_depth=2)
+        chunks = [_chunk(f"c{i}", f"chunk text {i}", page=i + 1) for i in range(6)]
+        lex_spy = _SpyLexical(
+            chunks,
+            bm25_hits=[(chunks[0], 5.0), (chunks[1], 4.0), (chunks[5], 3.0)],
+            tfidf_hits=[(chunks[2], 0.9), (chunks[3], 0.8)],
+        )
+        dense_hits = [
+            DenseRetrievalHit(chunks[4], 0.95, 4, "c4__w0", 0, "dense 4", 10),
+            DenseRetrievalHit(chunks[0], 0.90, 0, "c0__w1", 1, "dense 0", 12),
+        ]
+        dense_spy = _SpyDense(chunks, dense_hits)
+        hybrid = LexicalDenseHybridRetriever(
+            chunks,
+            bm25_weight=1.0,
+            tfidf_weight=1.0,
+            dense_weight=3.0,
+            candidate_depth=2,
+            lexical_retriever=lex_spy,
+            dense_retriever=dense_spy,
+        )
+
+        # Empty/whitespace query returns [] without calling sub-retrievers
+        self.assertEqual(hybrid.retrieve_candidate_pool("  "), [])
+        self.assertEqual(dense_spy.calls, [])
+
+        pool = hybrid.retrieve_candidate_pool("test query")
+        top2_diag = hybrid.retrieve_with_diagnostics("test query", top_k=2)
+        top2_std = hybrid.retrieve("test query", top_k=2)
+
+        # Pool is NOT truncated at candidate_depth=2 (contains all 5 union parents)
+        self.assertEqual(len(pool), 5)
+        self.assertEqual(len({id(h.chunk) for h in pool}), 5)
+        # top_k=2 outputs match exact prefix of full pool + preserve original identities
+        self.assertEqual([id(h.chunk) for h in top2_diag], [id(h.chunk) for h in pool[:2]])
+        self.assertEqual([(id(c), s) for c, s in top2_std], [(id(h.chunk), h.score) for h in pool[:2]])
+
 
 if __name__ == "__main__":
     unittest.main()
