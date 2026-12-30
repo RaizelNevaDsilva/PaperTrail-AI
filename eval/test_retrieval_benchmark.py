@@ -800,5 +800,213 @@ class TestDenseEvaluatorExtension(unittest.TestCase):
                 evaluator_main(["--retriever", "lexical", "--dense-query-instruction", "enabled"])
 
 
+class TestHybridEvaluatorExtension(unittest.TestCase):
+    def test_hybrid_selection_weights_h0_zero_dense_and_candidate_pool_diagnostics(self):
+        import numpy as np
+        from utils.embedding_cache import PassageEmbeddingCache
+        from utils.embedding_windows import WindowConfig
+        from utils.embeddings import BaseTextEmbedder, EmbeddingModelConfig
+
+        class _HybridMockEmbedder(BaseTextEmbedder):
+            def __init__(self):
+                self._cfg = EmbeddingModelConfig(
+                    model_name="mock-bge",
+                    hf_repo="mock/bge",
+                    revision="rev-hyb",
+                    model_file="m.onnx",
+                    precision="fp32",
+                    embedding_dim=4,
+                    max_tokens=64,
+                    query_instruction="PREF: ",
+                    use_query_instruction=True,
+                    cache_dir=Path("/tmp/mock-hyb"),
+                )
+                self.model_init_calls = 0
+
+            @property
+            def config(self):
+                return self._cfg
+
+            def count_tokens(self, text: str, *, is_query: bool = False, use_query_instruction=None) -> int:
+                return len(text.split()) + 2 + (2 if is_query else 0)
+
+            def _unit(self, arr):
+                v = np.asarray(arr, dtype=np.float32)
+                return (v / np.linalg.norm(v)).astype(np.float32)
+
+            def embed_query(self, text: str, *, use_query_instruction=None) -> np.ndarray:
+                self.model_init_calls += 1
+                return self._unit([1.0, 0.0, 0.0, 0.0])
+
+            def embed_passages(self, texts, batch_size=None) -> np.ndarray:
+                self.model_init_calls += 1
+                out = []
+                for t in texts:
+                    if "semantic paraphrase target" in t.lower():
+                        out.append(self._unit([1.0, 0.0, 0.0, 0.0]))
+                    else:
+                        out.append(self._unit([0.1, 1.0, 0.0, 0.0]))
+                return np.stack(out, axis=0) if out else np.empty((0, 4), dtype=np.float32)
+
+            def get_metadata(self):
+                return {"model_name": self._cfg.model_name, "model_initialized": self.model_init_calls > 0}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf_path = root / "docH.pdf"
+            doc = pymupdf.open()
+            for i in range(4):
+                p = doc.new_page()
+                p.insert_text((72, 72), f"Page {i + 1}")
+            doc.save(str(pdf_path))
+            doc.close()
+
+            sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "documents": [
+                        {"document_id": "docH", "split": "dev", "path": str(pdf_path), "pages": 4, "sha256": sha}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            dataset_path = root / "dataset.json"
+            dataset_path.write_text(
+                json.dumps({
+                    "dataset_version": "hyb-test-v1",
+                    "split": "dev",
+                    "corpus_manifest": str(manifest_path),
+                    "questions": [
+                        {
+                            "question_id": "qh1",
+                            "question": "lexical match keyword?",
+                            "category": "semantic_paraphrase",
+                            "answerable": True,
+                            "unanswerable_type": None,
+                            "expected_answer": "Paraphrase + keyword.",
+                            "gold_evidence": [
+                                _make_ev("ev_sem", "fg_sem", "docH", 2, ["anchor_sem_99"]),
+                                _make_ev("ev_lex", "fg_lex", "docH", 1, ["lexical match keyword"]),
+                            ],
+                            "absence_verification": None,
+                            "annotation_notes": [],
+                        },
+                        {
+                            "question_id": "uh1",
+                            "question": "unrelated topic?",
+                            "category": "unanswerable",
+                            "answerable": False,
+                            "unanswerable_type": "off_topic",
+                            "expected_answer": "Not found.",
+                            "gold_evidence": [],
+                            "absence_verification": "None.",
+                            "annotation_notes": [],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            chunks = [
+                ParsedChunk(chunk_id="c1", paper_title="Doc H", section="Results & Findings", page_number=1, text="lexical match keyword exact text"),
+                ParsedChunk(chunk_id="c2", paper_title="Doc H", section="Discussion", page_number=2, text="semantic paraphrase target anchor_sem_99"),
+                ParsedChunk(chunk_id="c3", paper_title="Doc H", section="Methodology", page_number=3, text="unrelated lexical filler keyword"),
+            ]
+            synth_doc = ParsedDocument(paper_title="Doc H", page_count=4, chunks=chunks)
+            wcfg = WindowConfig(direct_max_content_tokens=40, target_window_content_tokens=40, overlap_content_tokens=4)
+            cache = PassageEmbeddingCache(root / "cache", enabled=True)
+
+            # 1. H0 (dense_weight=0.0): must keep neural model completely uninitialized
+            emb_h0 = _HybridMockEmbedder()
+            rep_h0 = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=dataset_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                retriever_type="hybrid",
+                bm25_weight=1.0,
+                tfidf_weight=1.0,
+                dense_weight=0.0,
+                candidate_depth=3,
+                dense_embedder=emb_h0,
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                parser_fn=lambda *a, **kw: synth_doc,
+            )
+            self.assertEqual(emb_h0.model_init_calls, 0)
+            self.assertFalse(rep_h0["retrieval_config"]["hybrid_stats"]["dense_active"])
+            self.assertIsNone(rep_h0["retrieval_config"]["hybrid_stats"]["dense_stats"])
+            # Candidate pool for H0 saw only c1 & c3 (lexical matches), missed semantic c2
+            pool_h0 = rep_h0["candidate_pool_diagnostics"]
+            self.assertEqual(pool_h0["answerable_pool_evidence_availability"]["strict_req_ev_in_pool"], 1)
+            self.assertEqual(pool_h0["per_question_pool"][0]["dense_count"], 0)
+            self.assertEqual(pool_h0["evidence_funnel_by_k"]["@1"]["missing_from_pool"], 1)
+
+            # 2. H1 (d=1.0) vs H2 (d=2.0): identical candidate pool union, dense recovers c2 uniquely!
+            emb_h1 = _HybridMockEmbedder()
+            rep_h1 = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=dataset_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                retriever_type="hybrid",
+                bm25_weight=1.0,
+                tfidf_weight=1.0,
+                dense_weight=1.0,
+                candidate_depth=3,
+                dense_embedder=emb_h1,
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                parser_fn=lambda *a, **kw: synth_doc,
+            )
+            rep_h2 = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=dataset_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                retriever_type="hybrid",
+                bm25_weight=1.0,
+                tfidf_weight=1.0,
+                dense_weight=2.0,
+                candidate_depth=3,
+                dense_embedder=_HybridMockEmbedder(),
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                parser_fn=lambda *a, **kw: synth_doc,
+            )
+            self.assertEqual(
+                rep_h1["candidate_pool_diagnostics"]["corpus_union_signature_sha256"],
+                rep_h2["candidate_pool_diagnostics"]["corpus_union_signature_sha256"],
+            )
+            self.assertEqual(rep_h1["candidate_pool_diagnostics"]["answerable_pool_evidence_availability"]["strict_req_ev_in_pool"], 2)
+            # At k=2, ev_sem enters top-2 under H2 (2*1/61 > lex c3 rank 2); check funnel & parity
+            self.assertTrue(rep_h1["timing_ms"]["hybrid_component_breakdown"]["diagnostics_parity_verified"])
+            self.assertIn("hybrid_diagnostics", rep_h1["per_question"][0])
+            self.assertAlmostEqual(rep_h2["retrieval_config"]["signal_mass_share"]["dense_share"], 0.5, places=6)
+
+            # Artifact filenames include exact weight slugs
+            from unittest import mock
+
+            out_dir = root / "out_h"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch("eval.retrieval_benchmark._default_external_artifact_dir", return_value=out_dir):
+                p_h0 = save_report_json(rep_h0)
+                p_h2 = save_report_json(rep_h2)
+            self.assertTrue(p_h0.name.endswith("_hybrid_b1_t1_d0.json"))
+            self.assertTrue(p_h2.name.endswith("_hybrid_b1_t1_d2.json"))
+
+            # Invalid CLI & API configurations rejected
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="hybrid", bm25_weight=-1.0)
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="hybrid", bm25_weight=0.0, tfidf_weight=0.0, dense_weight=0.0)
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="hybrid", top_k_values=(6, 10), candidate_depth=5)
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "lexical", "--bm25-weight", "1.0"])
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "dense", "--candidate-depth", "20"])
+
+
 if __name__ == "__main__":
     unittest.main()

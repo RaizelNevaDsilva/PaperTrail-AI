@@ -159,20 +159,25 @@ class LexicalDenseHybridRetriever:
 
         self.lexical_retriever: Optional[HybridChunkRetriever] = None
         self.dense_retriever: Optional[Any] = None
+        self.lexical_index_build_ms: float = 0.0
+        self.dense_index_build_ms: float = 0.0
 
         use_lexical = (self.bm25_weight > 0.0) or (self.tfidf_weight > 0.0)
         if lexical_retriever is not None:
             self._validate_injected_corpus(lexical_retriever, "lexical_retriever")
             self.lexical_retriever = lexical_retriever
         elif use_lexical and self.chunks:
+            t_lex = time.perf_counter()
             self.lexical_retriever = HybridChunkRetriever(
                 self.chunks, exclude_references=False
             )
+            self.lexical_index_build_ms = (time.perf_counter() - t_lex) * 1000.0
 
         if dense_retriever is not None:
             self._validate_injected_corpus(dense_retriever, "dense_retriever")
             self.dense_retriever = dense_retriever
         elif self.dense_weight > 0.0 and self.chunks:
+            t_den = time.perf_counter()
             from utils.dense_retriever import DenseChunkRetriever
 
             self.dense_retriever = DenseChunkRetriever(
@@ -183,6 +188,7 @@ class LexicalDenseHybridRetriever:
                 exclude_references=False,
                 batch_size=batch_size,
             )
+            self.dense_index_build_ms = (time.perf_counter() - t_den) * 1000.0
 
         self.index_build_ms: float = (time.perf_counter() - t_start) * 1000.0
 
@@ -417,5 +423,7 @@ class LexicalDenseHybridRetriever:
             "lexical_active": self.lexical_retriever is not None and lex_sum > 0.0,
             "dense_active": self.dense_retriever is not None and self.dense_weight > 0.0,
             "dense_stats": dense_stats,
+            "lexical_index_build_ms": self.lexical_index_build_ms,
+            "dense_index_build_ms": self.dense_index_build_ms,
             "index_build_ms": self.index_build_ms,
         }

@@ -419,6 +419,14 @@ def build_corpus_index(
     dense_embedder: Any = None,
     dense_window_config: Any = None,
     dense_cache: Any = None,
+    bm25_weight: float = 1.0,
+    tfidf_weight: float = 1.0,
+    dense_weight: float = 1.0,
+    rrf_constant: float = 60.0,
+    candidate_depth: int = 30,
+    hybrid_use_query_instruction: bool = True,
+    hybrid_lexical_retriever: Any = None,
+    hybrid_dense_retriever: Any = None,
 ) -> Tuple[
     List[ParsedChunk],
     Dict[int, ChunkMeta],
@@ -428,11 +436,12 @@ def build_corpus_index(
     """
     Parses corpus documents in manifest order, builds a collision-safe sidecar
     registry keyed by `id(chunk)`, and constructs the requested retriever
-    (`HybridChunkRetriever` for `'lexical'` or `DenseChunkRetriever` for `'dense'`).
+    (`HybridChunkRetriever` for `'lexical'`, `DenseChunkRetriever` for `'dense'`,
+    or `LexicalDenseHybridRetriever` for `'hybrid'`).
     """
-    if retriever_type not in ("lexical", "dense"):
+    if retriever_type not in ("lexical", "dense", "hybrid"):
         raise ValueError(
-            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical' or 'dense'."
+            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical', 'dense', or 'hybrid'."
         )
     if parser_fn is None:
         parser_fn = parse_pdf_to_chunks
@@ -478,6 +487,24 @@ def build_corpus_index(
             embedding_cache=dense_cache,
             exclude_references=exclude_references,
         )
+    elif retriever_type == "hybrid":
+        from utils.hybrid_retriever import LexicalDenseHybridRetriever
+
+        retriever = LexicalDenseHybridRetriever(
+            all_chunks,
+            bm25_weight=bm25_weight,
+            tfidf_weight=tfidf_weight,
+            dense_weight=dense_weight,
+            rrf_constant=rrf_constant,
+            candidate_depth=candidate_depth,
+            exclude_references=exclude_references,
+            use_query_instruction=hybrid_use_query_instruction,
+            lexical_retriever=hybrid_lexical_retriever,
+            dense_retriever=hybrid_dense_retriever,
+            embedder=dense_embedder,
+            window_config=dense_window_config,
+            embedding_cache=dense_cache,
+        )
     else:
         retriever = HybridChunkRetriever(
             all_chunks, exclude_references=exclude_references
@@ -510,6 +537,8 @@ def build_corpus_index(
     }
     if retriever_type == "dense" and hasattr(retriever, "get_index_stats"):
         timing_and_counts["dense_stats"] = retriever.get_index_stats()
+    elif retriever_type == "hybrid" and hasattr(retriever, "get_index_stats"):
+        timing_and_counts["hybrid_stats"] = retriever.get_index_stats()
     return all_chunks, sidecar_by_id, retriever, timing_and_counts
 
 
@@ -1164,6 +1193,245 @@ def _resolve_dense_query_instruction_flag(mode: str) -> Optional[bool]:
     )
 
 
+def _compute_hybrid_candidate_pool_diagnostics(
+    questions: Sequence[Dict[str, Any]],
+    retriever: Any,
+    sidecar_by_id: Dict[int, ChunkMeta],
+    raw_hits_by_qid: Dict[str, Dict[int, List[Tuple[ParsedChunk, float]]]],
+    *,
+    anchor_match_mode: str,
+    eff_use_query_instruction: bool,
+    k_values: Sequence[int],
+) -> Dict[str, Any]:
+    """
+    Separately measures pre-truncation candidate-pool membership and gold
+    evidence availability across the union of active signals (`weight > 0.0`).
+    For `dense_weight == 0.0`, dense retrieval is never queried so neural models
+    stay uninitialized.
+    """
+    eff_depth = min(int(retriever.candidate_depth), len(retriever.chunks))
+    per_q_pool: List[Dict[str, Any]] = []
+
+    req_ev_in_pool = 0
+    req_ev_total = 0
+    req_fg_in_pool = 0
+    req_fg_total = 0
+    q_complete_in_pool = 0
+    ans_count = 0
+    multi_count = 0
+    multi_complete_in_pool = 0
+
+    union_sizes: List[int] = []
+    bm25_sizes: List[int] = []
+    tfidf_sizes: List[int] = []
+    dense_sizes: List[int] = []
+    uniq_bm25_sizes: List[int] = []
+    uniq_tfidf_sizes: List[int] = []
+    uniq_dense_sizes: List[int] = []
+    ov_bm25_tfidf: List[int] = []
+    ov_bm25_dense: List[int] = []
+    ov_tfidf_dense: List[int] = []
+    ov_all3: List[int] = []
+
+    evidence_status_counts: Dict[str, Dict[str, int]] = {
+        f"@{k}": {"in_topk": 0, "in_pool_outside_topk": 0, "missing_from_pool": 0}
+        for k in k_values
+    }
+    evidence_gap_details: List[Dict[str, Any]] = []
+
+    for q in questions:
+        qid = q["question_id"]
+        q_text = q["question"]
+
+        bm25_ids: Set[int] = set()
+        tfidf_ids: Set[int] = set()
+        dense_ids: Set[int] = set()
+
+        if q_text.strip() and retriever.chunks:
+            if retriever.bm25_weight > 0.0 and retriever.lexical_retriever is not None:
+                for ch, sc in retriever.lexical_retriever.retrieve_bm25(
+                    q_text, top_k=eff_depth
+                ):
+                    if float(sc) > 0.0:
+                        bm25_ids.add(id(ch))
+            if retriever.tfidf_weight > 0.0 and retriever.lexical_retriever is not None:
+                for ch, sc in retriever.lexical_retriever.retrieve_tfidf(
+                    q_text, top_k=eff_depth
+                ):
+                    if float(sc) > 0.0:
+                        tfidf_ids.add(id(ch))
+            if retriever.dense_weight > 0.0 and retriever.dense_retriever is not None:
+                for dh in retriever.dense_retriever.retrieve_with_diagnostics(
+                    q_text,
+                    top_k=eff_depth,
+                    use_query_instruction=eff_use_query_instruction,
+                ):
+                    dense_ids.add(id(dh.chunk))
+
+        union_ids = bm25_ids | tfidf_ids | dense_ids
+        union_metas = [sidecar_by_id[cid] for cid in union_ids if cid in sidecar_by_id]
+        union_keys = sorted(m.global_chunk_key for m in union_metas)
+
+        u_cnt = len(union_ids)
+        ub = len(bm25_ids - tfidf_ids - dense_ids)
+        ut = len(tfidf_ids - bm25_ids - dense_ids)
+        ud = len(dense_ids - bm25_ids - tfidf_ids)
+        bt = len(bm25_ids & tfidf_ids)
+        bd = len(bm25_ids & dense_ids)
+        td_cnt = len(tfidf_ids & dense_ids)
+        all3 = len(bm25_ids & tfidf_ids & dense_ids)
+
+        union_sizes.append(u_cnt)
+        bm25_sizes.append(len(bm25_ids))
+        tfidf_sizes.append(len(tfidf_ids))
+        dense_sizes.append(len(dense_ids))
+        uniq_bm25_sizes.append(ub)
+        uniq_tfidf_sizes.append(ut)
+        uniq_dense_sizes.append(ud)
+        ov_bm25_tfidf.append(bt)
+        ov_bm25_dense.append(bd)
+        ov_tfidf_dense.append(td_cnt)
+        ov_all3.append(all3)
+
+        pool_q_rec: Dict[str, Any] = {
+            "question_id": qid,
+            "answerable": bool(q["answerable"]),
+            "union_count": u_cnt,
+            "bm25_count": len(bm25_ids),
+            "tfidf_count": len(tfidf_ids),
+            "dense_count": len(dense_ids),
+            "unique_bm25": ub,
+            "unique_tfidf": ut,
+            "unique_dense": ud,
+            "overlap_bm25_tfidf": bt,
+            "overlap_bm25_dense": bd,
+            "overlap_tfidf_dense": td_cnt,
+            "overlap_all_three": all3,
+            "union_chunk_keys_sha256": hashlib.sha256(
+                "|".join(union_keys).encode("utf-8")
+            ).hexdigest(),
+        }
+
+        if q["answerable"]:
+            ans_count += 1
+            req_evs = [ev for ev in q["gold_evidence"] if ev["requirement"] == "required"]
+            match_key = "strict_match" if anchor_match_mode == "all" else "any_match"
+
+            pool_ev_res: Dict[str, Dict[str, Any]] = {}
+            for ev in req_evs:
+                res_p = evaluate_evidence_against_metas(ev, union_metas)
+                pool_ev_res[ev["evidence_id"]] = res_p
+                req_ev_total += 1
+                in_pool = bool(res_p["strict_match"])
+                if in_pool:
+                    req_ev_in_pool += 1
+
+                per_ev_k_status: Dict[str, str] = {}
+                for k in k_values:
+                    k_metas = [sidecar_by_id[id(ch)] for ch, _ in raw_hits_by_qid[qid][k]]
+                    in_k = bool(evaluate_evidence_against_metas(ev, k_metas)["strict_match"])
+                    if in_k:
+                        status = "in_topk"
+                    elif in_pool:
+                        status = "in_pool_outside_topk"
+                    else:
+                        status = "missing_from_pool"
+                    evidence_status_counts[f"@{k}"][status] += 1
+                    per_ev_k_status[f"@{k}"] = status
+
+                if any(st != "in_topk" for st in per_ev_k_status.values()):
+                    evidence_gap_details.append(
+                        {
+                            "question_id": qid,
+                            "evidence_id": ev["evidence_id"],
+                            "document_id": ev["document_id"],
+                            "pdf_page": ev["pdf_page"],
+                            "in_pool": in_pool,
+                            "status_by_k": per_ev_k_status,
+                        }
+                    )
+
+            fg_cov, fg_tot, _ = _evaluate_fact_groups(req_evs, pool_ev_res, match_key)
+            req_fg_in_pool += fg_cov
+            req_fg_total += fg_tot
+            q_comp = fg_tot > 0 and fg_cov == fg_tot
+            if q_comp:
+                q_complete_in_pool += 1
+
+            req_docs = {ev["document_id"] for ev in req_evs}
+            is_multi = len(req_docs) >= 2
+            multi_comp = False
+            if is_multi:
+                multi_count += 1
+                docs_ok = True
+                for d_id in req_docs:
+                    d_evs = [ev for ev in req_evs if ev["document_id"] == d_id]
+                    dc, dt, _ = _evaluate_fact_groups(d_evs, pool_ev_res, match_key)
+                    if dt == 0 or dc != dt:
+                        docs_ok = False
+                        break
+                multi_comp = docs_ok and q_comp
+                if multi_comp:
+                    multi_complete_in_pool += 1
+
+            pool_q_rec["req_ev_in_pool"] = sum(
+                1 for r in pool_ev_res.values() if r["strict_match"]
+            )
+            pool_q_rec["req_ev_total"] = len(req_evs)
+            pool_q_rec["req_fg_in_pool"] = fg_cov
+            pool_q_rec["req_fg_total"] = fg_tot
+            pool_q_rec["complete_in_pool"] = q_comp
+            pool_q_rec["multi_paper_complete_in_pool"] = multi_comp if is_multi else None
+
+        per_q_pool.append(pool_q_rec)
+
+    def _mean(vals: Sequence[int]) -> float:
+        return float(sum(vals) / len(vals)) if vals else 0.0
+
+    union_digest = hashlib.sha256(
+        "\n".join(
+            f"{r['question_id']}:{r['union_chunk_keys_sha256']}" for r in per_q_pool
+        ).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "effective_candidate_depth": eff_depth,
+        "corpus_union_signature_sha256": union_digest,
+        "mean_counts_all_queries": {
+            "unique_candidates": _mean(union_sizes),
+            "bm25": _mean(bm25_sizes),
+            "tfidf": _mean(tfidf_sizes),
+            "dense": _mean(dense_sizes),
+            "unique_to_bm25": _mean(uniq_bm25_sizes),
+            "unique_to_tfidf": _mean(uniq_tfidf_sizes),
+            "unique_to_dense": _mean(uniq_dense_sizes),
+            "overlap_bm25_tfidf": _mean(ov_bm25_tfidf),
+            "overlap_bm25_dense": _mean(ov_bm25_dense),
+            "overlap_tfidf_dense": _mean(ov_tfidf_dense),
+            "overlap_all_three": _mean(ov_all3),
+        },
+        "answerable_pool_evidence_availability": {
+            "answerable_questions": ans_count,
+            "strict_req_ev_in_pool": req_ev_in_pool,
+            "strict_req_ev_total": req_ev_total,
+            "strict_req_ev_rate": req_ev_in_pool / req_ev_total if req_ev_total else 0.0,
+            "req_fg_in_pool": req_fg_in_pool,
+            "req_fg_total": req_fg_total,
+            "req_fg_rate": req_fg_in_pool / req_fg_total if req_fg_total else 0.0,
+            "questions_complete_in_pool": q_complete_in_pool,
+            "question_complete_rate": q_complete_in_pool / ans_count if ans_count else 0.0,
+            "multi_paper_questions": multi_count,
+            "multi_paper_complete_in_pool": multi_complete_in_pool,
+            "multi_paper_complete_rate": (
+                multi_complete_in_pool / multi_count if multi_count else None
+            ),
+        },
+        "evidence_funnel_by_k": evidence_status_counts,
+        "evidence_gaps_detail": evidence_gap_details,
+        "per_question_pool": per_q_pool,
+    }
+
+
 def run_retrieval_evaluation(
     *,
     split: str = "dev",
@@ -1176,35 +1444,68 @@ def run_retrieval_evaluation(
     exclude_references: bool = True,
     retriever_type: str = "lexical",
     dense_query_instruction: str = "default",
+    bm25_weight: float = 1.0,
+    tfidf_weight: float = 1.0,
+    dense_weight: float = 1.0,
+    rrf_constant: float = 60.0,
+    candidate_depth: int = 30,
+    hybrid_query_instruction: str = "enabled",
     include_ungated_diagnostics: bool = False,
     dense_embedder: Any = None,
     dense_window_config: Any = None,
     dense_cache: Any = None,
+    hybrid_lexical_retriever: Any = None,
+    hybrid_dense_retriever: Any = None,
     parser_fn=None,
 ) -> Dict[str, Any]:
     """
     Runs end-to-end verification, corpus parsing/indexing, retrieval timing,
     metric aggregation, prefix consistency check, and optional diagnostics.
     """
-    if retriever_type not in ("lexical", "dense"):
+    if retriever_type not in ("lexical", "dense", "hybrid"):
         raise ValueError(
-            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical' or 'dense'."
+            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical', 'dense', or 'hybrid'."
         )
     if dense_query_instruction not in ("default", "enabled", "disabled"):
         raise ValueError(
             f"Invalid dense_query_instruction {dense_query_instruction!r}; "
             f"expected 'default', 'enabled', or 'disabled'."
         )
-    if retriever_type == "lexical" and dense_query_instruction != "default":
+    if hybrid_query_instruction not in ("enabled", "disabled"):
+        raise ValueError(
+            f"Invalid hybrid_query_instruction {hybrid_query_instruction!r}; "
+            f"expected 'enabled' or 'disabled'."
+        )
+    if retriever_type != "dense" and dense_query_instruction != "default":
         raise ValueError(
             "dense_query_instruction ('enabled'/'disabled') is only valid with retriever_type='dense'."
         )
 
     dense_qi_override = _resolve_dense_query_instruction_flag(dense_query_instruction)
+    hybrid_use_qi = hybrid_query_instruction == "enabled"
 
     k_values = tuple(sorted({int(k) for k in top_k_values}))
     if not k_values or any(k <= 0 for k in k_values):
         raise ValueError(f"top_k values must be positive integers; got {top_k_values}")
+
+    if retriever_type == "hybrid":
+        from utils.hybrid_retriever import (
+            _validate_positive_int,
+            _validate_rrf_constant,
+            _validate_weight,
+        )
+
+        bw = _validate_weight("bm25_weight", bm25_weight)
+        tw = _validate_weight("tfidf_weight", tfidf_weight)
+        dw = _validate_weight("dense_weight", dense_weight)
+        if (bw + tw + dw) <= 0.0:
+            raise ValueError("At least one hybrid weight must be > 0.0.")
+        _ = _validate_rrf_constant(rrf_constant)
+        cd = _validate_positive_int("candidate_depth", candidate_depth)
+        if max(k_values) > cd:
+            raise ValueError(
+                f"max top_k ({max(k_values)}) cannot exceed candidate_depth ({cd})."
+            )
 
     ds_path = dataset_path or DEFAULT_DATASET_PATHS.get(split)
     if ds_path is None:
@@ -1224,6 +1525,14 @@ def run_retrieval_evaluation(
         dense_embedder=dense_embedder,
         dense_window_config=dense_window_config,
         dense_cache=dense_cache,
+        bm25_weight=bm25_weight,
+        tfidf_weight=tfidf_weight,
+        dense_weight=dense_weight,
+        rrf_constant=rrf_constant,
+        candidate_depth=candidate_depth,
+        hybrid_use_query_instruction=hybrid_use_qi,
+        hybrid_lexical_retriever=hybrid_lexical_retriever,
+        hybrid_dense_retriever=hybrid_dense_retriever,
     )
 
     parser_ceiling = compute_parser_evidence_ceiling(questions, sidecar_by_id)
@@ -1251,6 +1560,8 @@ def run_retrieval_evaluation(
     retrieve_kwargs: Dict[str, Any] = {}
     if retriever_type == "dense":
         retrieve_kwargs["use_query_instruction"] = dense_qi_override
+    elif retriever_type == "hybrid":
+        retrieve_kwargs["use_query_instruction"] = hybrid_use_qi
 
     for q in questions:
         qid = q["question_id"]
@@ -1292,8 +1603,11 @@ def run_retrieval_evaluation(
 
     eval_matching_ms = (time.perf_counter() - t_eval_start) * 1000.0
 
-    # 2b. Separate non-timed dense winning-window diagnostic pass & component breakdown
+    # 2b. Separate non-timed diagnostic parity pass + component breakdown
     dense_diag_summary: Optional[Dict[str, Any]] = None
+    hybrid_diag_summary: Optional[Dict[str, Any]] = None
+    candidate_pool_diag: Optional[Dict[str, Any]] = None
+
     if retriever_type == "dense" and hasattr(retriever, "retrieve_with_diagnostics"):
         max_k = max(k_values)
         query_embed_latencies: List[float] = []
@@ -1328,7 +1642,6 @@ def run_retrieval_evaluation(
                 for r_idx, dh in enumerate(diag_hits)
             ]
 
-            # Warm component timing breakdown outside primary retrieve() loop
             if getattr(retriever, "window_matrix", None) is not None and retriever.window_matrix.shape[0] > 0 and q["question"].strip():
                 tq0 = time.perf_counter()
                 q_vec = retriever.embedder.embed_query(
@@ -1359,6 +1672,113 @@ def run_retrieval_evaluation(
             "diagnostics_parity_verified": True,
             "warm_query_embedding_ms": _latency_summary(query_embed_latencies),
             "similarity_and_ranking_ms": _latency_summary(sim_rank_latencies),
+        }
+
+    elif retriever_type == "hybrid" and hasattr(retriever, "retrieve_with_diagnostics"):
+        max_k = max(k_values)
+        parity_mismatches_h: List[str] = []
+        lex_cand_latencies: List[float] = []
+        dense_cand_latencies: List[float] = []
+        fusion_latencies: List[float] = []
+        eff_depth = min(int(retriever.candidate_depth), len(retriever.chunks))
+
+        for idx, q in enumerate(questions):
+            qid = q["question_id"]
+            for k_val in k_values:
+                diag_k = retriever.retrieve_with_diagnostics(
+                    q["question"], top_k=k_val, use_query_instruction=hybrid_use_qi
+                )
+                primary_k = raw_hits_by_qid[qid][k_val]
+                if len(diag_k) != len(primary_k) or any(
+                    id(dh.chunk) != id(ph[0])
+                    or not math.isclose(float(dh.score), float(ph[1]), rel_tol=0.0, abs_tol=1e-12)
+                    for dh, ph in zip(diag_k, primary_k)
+                ):
+                    parity_mismatches_h.append(f"{qid}@{k_val}")
+                if k_val == max_k:
+                    per_question_records[idx]["hybrid_diagnostics"] = [
+                        {
+                            "rank": r_idx + 1,
+                            "document_id": sidecar_by_id[id(dh.chunk)].document_id,
+                            "pdf_page": int(dh.chunk.page_number),
+                            "chunk_id": dh.chunk.chunk_id,
+                            "score": float(dh.score),
+                            "bm25_rank": dh.bm25_rank,
+                            "tfidf_rank": dh.tfidf_rank,
+                            "dense_rank": dh.dense_rank,
+                            "bm25_rrf": float(dh.bm25_rrf),
+                            "tfidf_rrf": float(dh.tfidf_rrf),
+                            "dense_rrf": float(dh.dense_rrf),
+                            "bm25_score": dh.bm25_score,
+                            "tfidf_score": dh.tfidf_score,
+                            "dense_score": dh.dense_score,
+                            "best_window_id": dh.best_window_id,
+                            "best_window_index": dh.best_window_index,
+                            "best_window_token_count": dh.best_window_token_count,
+                        }
+                        for r_idx, dh in enumerate(diag_k)
+                    ]
+
+            if retriever.chunks and q["question"].strip():
+                tl0 = time.perf_counter()
+                bm25_c, tfidf_c = [], []
+                if retriever.bm25_weight > 0.0 and retriever.lexical_retriever is not None:
+                    bm25_c = [
+                        (retriever._resolve_parent_index(ch, "bm25"), float(sc))
+                        for ch, sc in retriever.lexical_retriever.retrieve_bm25(
+                            q["question"], top_k=eff_depth
+                        )
+                        if float(sc) > 0.0
+                    ]
+                if retriever.tfidf_weight > 0.0 and retriever.lexical_retriever is not None:
+                    tfidf_c = [
+                        (retriever._resolve_parent_index(ch, "tfidf"), float(sc))
+                        for ch, sc in retriever.lexical_retriever.retrieve_tfidf(
+                            q["question"], top_k=eff_depth
+                        )
+                        if float(sc) > 0.0
+                    ]
+                lex_cand_latencies.append((time.perf_counter() - tl0) * 1000.0)
+
+                dense_c = []
+                if retriever.dense_weight > 0.0 and retriever.dense_retriever is not None:
+                    td0 = time.perf_counter()
+                    d_hits = retriever.dense_retriever.retrieve_with_diagnostics(
+                        q["question"],
+                        top_k=eff_depth,
+                        use_query_instruction=hybrid_use_qi,
+                    )
+                    dense_c = [
+                        (retriever._resolve_parent_index(dh.chunk, "dense"), dh)
+                        for dh in d_hits
+                    ]
+                    dense_cand_latencies.append((time.perf_counter() - td0) * 1000.0)
+
+                tf0 = time.perf_counter()
+                _ = retriever._fuse_weighted_rrf(bm25_c, tfidf_c, dense_c)
+                fusion_latencies.append((time.perf_counter() - tf0) * 1000.0)
+
+        if parity_mismatches_h:
+            raise AssertionError(
+                f"Parity failure between retrieve() and retrieve_with_diagnostics() for: {parity_mismatches_h}"
+            )
+
+        candidate_pool_diag = _compute_hybrid_candidate_pool_diagnostics(
+            questions,
+            retriever,
+            sidecar_by_id,
+            raw_hits_by_qid,
+            anchor_match_mode=anchor_match_mode,
+            eff_use_query_instruction=hybrid_use_qi,
+            k_values=k_values,
+        )
+        hybrid_diag_summary = {
+            "diagnostics_parity_verified": True,
+            "lexical_candidates_ms": _latency_summary(lex_cand_latencies),
+            "dense_candidates_ms": (
+                _latency_summary(dense_cand_latencies) if dense_cand_latencies else None
+            ),
+            "rrf_fusion_ms": _latency_summary(fusion_latencies),
         }
 
     # 3. Aggregate metrics & per-category breakdown
@@ -1464,6 +1884,37 @@ def run_retrieval_evaluation(
             "anchor_match_mode": anchor_match_mode,
             "dense_stats": dstats,
         }
+    elif retriever_type == "hybrid":
+        hstats = corpus_info.get("hybrid_stats", {})
+        retrieval_config = {
+            "retriever_type": "hybrid",
+            "retriever_class": "LexicalDenseHybridRetriever",
+            "parser_function": "parse_pdf_to_chunks",
+            "max_chunk_chars": max_chunk_chars,
+            "overlap_chars": overlap_chars,
+            "exclude_references": corpus_info["exclude_references"],
+            "total_parsed_chunks": corpus_info["total_parsed_chunks"],
+            "indexed_chunks": corpus_info["indexed_chunks"],
+            "excluded_references_chunks": corpus_info["excluded_references_chunks"],
+            "fusion_method": hstats.get("fusion_method", "weighted_rrf"),
+            "weights": hstats.get(
+                "weights",
+                {
+                    "bm25_weight": float(bm25_weight),
+                    "tfidf_weight": float(tfidf_weight),
+                    "dense_weight": float(dense_weight),
+                },
+            ),
+            "signal_mass_share": hstats.get("signal_mass_share"),
+            "rrf_constant": hstats.get("rrf_constant", float(rrf_constant)),
+            "candidate_depth": hstats.get("candidate_depth", int(candidate_depth)),
+            "hybrid_query_instruction_mode": hybrid_query_instruction,
+            "use_query_instruction_effective": hybrid_use_qi,
+            "min_score": None,
+            "top_k_values": list(k_values),
+            "anchor_match_mode": anchor_match_mode,
+            "hybrid_stats": hstats,
+        }
     else:
         retrieval_config = {
             "retriever_type": "lexical",
@@ -1516,9 +1967,19 @@ def run_retrieval_evaluation(
         timing_block["cache_lookup_ms"] = dstats.get("cache_lookup_ms")
         if dense_diag_summary is not None:
             timing_block["dense_component_breakdown"] = dense_diag_summary
+    elif retriever_type == "hybrid":
+        hstats = corpus_info.get("hybrid_stats", {})
+        timing_block["lexical_index_build_ms"] = hstats.get("lexical_index_build_ms")
+        timing_block["dense_index_build_ms"] = hstats.get("dense_index_build_ms")
+        dstats = hstats.get("dense_stats") or {}
+        if dstats:
+            timing_block["window_generation_ms"] = dstats.get("window_generation_ms")
+            timing_block["cache_lookup_ms"] = dstats.get("cache_lookup_ms")
+        if hybrid_diag_summary is not None:
+            timing_block["hybrid_component_breakdown"] = hybrid_diag_summary
 
     return {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "git": _collect_git_metadata(),
         "runtime_env": _collect_runtime_metadata(),
@@ -1545,6 +2006,7 @@ def run_retrieval_evaluation(
         "parser_evidence_ceiling": parser_ceiling,
         "filtered_corpus_evidence_ceiling": filtered_ceiling,
         "removed_by_filter_evidence": removed_by_filter_evidence,
+        "candidate_pool_diagnostics": candidate_pool_diag,
         "timing_ms": timing_block,
         "invariants": {
             "checked_top6_vs_top10_prefix": has_6_and_10,
@@ -1606,6 +2068,14 @@ def save_report_json(
                 "default": "dense_default",
             }
             mode_slug = slug_map.get(qi_mode, f"dense_{qi_mode}")
+        elif rtype == "hybrid":
+            w = rcfg.get("weights", {})
+            def _num_slug(v: Any) -> str:
+                return f"{float(v):g}".replace(".", "p")
+            bw_s = _num_slug(w.get("bm25_weight", 1.0))
+            tw_s = _num_slug(w.get("tfidf_weight", 1.0))
+            dw_s = _num_slug(w.get("dense_weight", 1.0))
+            mode_slug = f"hybrid_b{bw_s}_t{tw_s}_d{dw_s}"
         else:
             mode_slug = "lexical"
         candidate = out_dir / f"{split}_{ts}_{sha}_{mode_slug}.json"
@@ -1645,7 +2115,12 @@ def format_console_report(report: Dict[str, Any]) -> str:
             f" | query_instruction={rcfg.get('use_query_instruction_effective')} "
             f"(mode={rcfg.get('dense_query_instruction_mode')})"
             if rcfg.get("retriever_type") == "dense"
-            else ""
+            else (
+                f" | weights={rcfg.get('weights')} k_rrf={rcfg.get('rrf_constant')} "
+                f"depth={rcfg.get('candidate_depth')} qi={rcfg.get('use_query_instruction_effective')}"
+                if rcfg.get("retriever_type") == "hybrid"
+                else ""
+            )
         )
     )
     lines.append(
@@ -1664,6 +2139,19 @@ def format_console_report(report: Dict[str, Any]) -> str:
             f"cache_hits={cs.get('hits')}/{ds_info.get('total_windows')}, "
             f"inference_calls={cs.get('inference_calls')}"
         )
+    elif rcfg.get("retriever_type") == "hybrid" and rcfg.get("hybrid_stats"):
+        hs = rcfg["hybrid_stats"]
+        ds_info = hs.get("dense_stats")
+        if ds_info:
+            cs = ds_info.get("cache_stats", {})
+            mm = ds_info.get("model_metadata", {})
+            lines.append(
+                f"Hybrid dense component: model_initialized={mm.get('model_initialized')}, "
+                f"windows={ds_info.get('total_windows')}, cache_hits={cs.get('hits')}/{ds_info.get('total_windows')}, "
+                f"inference_calls={cs.get('inference_calls')}"
+            )
+        else:
+            lines.append("Hybrid dense component: disabled (dense_weight=0.0, model_initialized=False)")
 
     ceil = report["parser_evidence_ceiling"]
     lines.append("\n--- Parser Evidence Coverage Ceiling (Pre-Ranking) ---")
@@ -1780,7 +2268,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--overlap-chars", type=int, default=150)
     parser.add_argument(
         "--retriever",
-        choices=("lexical", "dense"),
+        choices=("lexical", "dense", "hybrid"),
         default="lexical",
         help="Retriever implementation to evaluate (default: lexical)",
     )
@@ -1789,6 +2277,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         choices=("default", "enabled", "disabled"),
         default="default",
         help="Dense query instruction mode (default: configured default; only for --retriever dense)",
+    )
+    parser.add_argument(
+        "--bm25-weight",
+        type=float,
+        default=None,
+        help="BM25 RRF weight (default: 1.0; only for --retriever hybrid)",
+    )
+    parser.add_argument(
+        "--tfidf-weight",
+        type=float,
+        default=None,
+        help="TF-IDF RRF weight (default: 1.0; only for --retriever hybrid)",
+    )
+    parser.add_argument(
+        "--dense-weight",
+        type=float,
+        default=None,
+        help="Dense RRF weight (default: 1.0; only for --retriever hybrid)",
+    )
+    parser.add_argument(
+        "--rrf-constant",
+        type=float,
+        default=None,
+        help="RRF smoothing constant k > 0 (default: 60.0; only for --retriever hybrid)",
+    )
+    parser.add_argument(
+        "--candidate-depth",
+        type=int,
+        default=None,
+        help="Per-signal candidate depth >= max(top-k) (default: 30; only for --retriever hybrid)",
+    )
+    parser.add_argument(
+        "--hybrid-query-instruction",
+        choices=("enabled", "disabled"),
+        default=None,
+        help="Hybrid dense query instruction mode (default: enabled; only for --retriever hybrid)",
     )
     parser.add_argument(
         "--no-exclude-references",
@@ -1831,8 +2355,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result = runner.run(suite)
         return 0 if result.wasSuccessful() else 1
 
-    if args.retriever == "lexical" and args.dense_query_instruction != "default":
+    if args.retriever != "dense" and args.dense_query_instruction != "default":
         parser.error("--dense-query-instruction can only be used with --retriever dense")
+
+    hybrid_flags = (
+        args.bm25_weight,
+        args.tfidf_weight,
+        args.dense_weight,
+        args.rrf_constant,
+        args.candidate_depth,
+        args.hybrid_query_instruction,
+    )
+    if args.retriever != "hybrid" and any(v is not None for v in hybrid_flags):
+        parser.error(
+            "Hybrid options (--bm25-weight, --tfidf-weight, --dense-weight, "
+            "--rrf-constant, --candidate-depth, --hybrid-query-instruction) can only be used with --retriever hybrid"
+        )
 
     report = run_retrieval_evaluation(
         split=args.split,
@@ -1845,6 +2383,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         exclude_references=args.exclude_references,
         retriever_type=args.retriever,
         dense_query_instruction=args.dense_query_instruction,
+        bm25_weight=1.0 if args.bm25_weight is None else args.bm25_weight,
+        tfidf_weight=1.0 if args.tfidf_weight is None else args.tfidf_weight,
+        dense_weight=1.0 if args.dense_weight is None else args.dense_weight,
+        rrf_constant=60.0 if args.rrf_constant is None else args.rrf_constant,
+        candidate_depth=30 if args.candidate_depth is None else args.candidate_depth,
+        hybrid_query_instruction=(
+            "enabled" if args.hybrid_query_instruction is None else args.hybrid_query_instruction
+        ),
         include_ungated_diagnostics=args.include_ungated_diagnostics,
     )
     print(format_console_report(report))
