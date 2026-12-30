@@ -409,6 +409,24 @@ def load_and_validate_dataset(
 # ---------------------------------------------------------------------------
 
 
+def _read_process_memory_mb() -> Optional[Dict[str, float]]:
+    """Reads VmRSS and VmHWM (MiB) from /proc/self/status when available."""
+    status_path = Path("/proc/self/status")
+    if not status_path.is_file():
+        return None
+    out: Dict[str, float] = {}
+    try:
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith(("VmRSS:", "VmHWM:")):
+                key, val = line.split(":", 1)
+                parts = val.strip().split()
+                if parts:
+                    out[key] = round(int(parts[0]) / 1024.0, 2)
+    except OSError:
+        return None
+    return out or None
+
+
 def build_corpus_index(
     verified_docs: Dict[str, Dict[str, Any]],
     max_chunk_chars: int = 1800,
@@ -427,6 +445,11 @@ def build_corpus_index(
     hybrid_use_query_instruction: bool = True,
     hybrid_lexical_retriever: Any = None,
     hybrid_dense_retriever: Any = None,
+    rerank_model: Optional[str] = None,
+    rerank_batch_size: Optional[int] = None,
+    rerank_expected_model_sha256: Optional[str] = None,
+    rerank_expected_tokenizer_sha256: Optional[str] = None,
+    cross_encoder: Any = None,
 ) -> Tuple[
     List[ParsedChunk],
     Dict[int, ChunkMeta],
@@ -437,11 +460,11 @@ def build_corpus_index(
     Parses corpus documents in manifest order, builds a collision-safe sidecar
     registry keyed by `id(chunk)`, and constructs the requested retriever
     (`HybridChunkRetriever` for `'lexical'`, `DenseChunkRetriever` for `'dense'`,
-    or `LexicalDenseHybridRetriever` for `'hybrid'`).
+    `LexicalDenseHybridRetriever` for `'hybrid'`, or `RerankedChunkRetriever` for `'reranked'`).
     """
-    if retriever_type not in ("lexical", "dense", "hybrid"):
+    if retriever_type not in ("lexical", "dense", "hybrid", "reranked"):
         raise ValueError(
-            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical', 'dense', or 'hybrid'."
+            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical', 'dense', 'hybrid', or 'reranked'."
         )
     if parser_fn is None:
         parser_fn = parse_pdf_to_chunks
@@ -505,6 +528,60 @@ def build_corpus_index(
             window_config=dense_window_config,
             embedding_cache=dense_cache,
         )
+    elif retriever_type == "reranked":
+        from utils.hybrid_retriever import LexicalDenseHybridRetriever
+        from utils.reranker import (
+            DEFAULT_RERANKER_BATCH_SIZE,
+            DEFAULT_RERANKER_MODEL,
+            FastEmbedCrossEncoder,
+            RerankedChunkRetriever,
+            VALIDATED_RERANKER_REVISION,
+        )
+
+        eff_rerank_model = rerank_model or DEFAULT_RERANKER_MODEL
+        eff_rerank_bs = (
+            DEFAULT_RERANKER_BATCH_SIZE
+            if rerank_batch_size is None
+            else int(rerank_batch_size)
+        )
+        if cross_encoder is not None:
+            reranker_obj = cross_encoder
+        else:
+            ce_kwargs: Dict[str, Any] = {
+                "model_name": eff_rerank_model,
+                "default_batch_size": eff_rerank_bs,
+                "expected_model_sha256": rerank_expected_model_sha256,
+                "expected_tokenizer_sha256": rerank_expected_tokenizer_sha256,
+                "local_files_only": True,
+            }
+            if eff_rerank_model != DEFAULT_RERANKER_MODEL:
+                ce_kwargs["hf_repo"] = eff_rerank_model
+                ce_kwargs["revision"] = ""
+            else:
+                ce_kwargs["revision"] = VALIDATED_RERANKER_REVISION
+            reranker_obj = FastEmbedCrossEncoder(**ce_kwargs)
+
+        stage1_hybrid = LexicalDenseHybridRetriever(
+            all_chunks,
+            bm25_weight=bm25_weight,
+            tfidf_weight=tfidf_weight,
+            dense_weight=dense_weight,
+            rrf_constant=rrf_constant,
+            candidate_depth=candidate_depth,
+            exclude_references=exclude_references,
+            use_query_instruction=hybrid_use_query_instruction,
+            lexical_retriever=hybrid_lexical_retriever,
+            dense_retriever=hybrid_dense_retriever,
+            embedder=dense_embedder,
+            window_config=dense_window_config,
+            embedding_cache=dense_cache,
+        )
+        retriever = RerankedChunkRetriever(
+            all_chunks,
+            hybrid_retriever=stage1_hybrid,
+            reranker=reranker_obj,
+            batch_size=eff_rerank_bs,
+        )
     else:
         retriever = HybridChunkRetriever(
             all_chunks, exclude_references=exclude_references
@@ -539,6 +616,8 @@ def build_corpus_index(
         timing_and_counts["dense_stats"] = retriever.get_index_stats()
     elif retriever_type == "hybrid" and hasattr(retriever, "get_index_stats"):
         timing_and_counts["hybrid_stats"] = retriever.get_index_stats()
+    elif retriever_type == "reranked" and hasattr(retriever, "get_index_stats"):
+        timing_and_counts["rerank_stats"] = retriever.get_index_stats()
     return all_chunks, sidecar_by_id, retriever, timing_and_counts
 
 
@@ -1432,6 +1511,327 @@ def _compute_hybrid_candidate_pool_diagnostics(
     }
 
 
+def _compute_rerank_diagnostics(
+    questions: Sequence[Dict[str, Any]],
+    retriever: Any,
+    sidecar_by_id: Dict[int, ChunkMeta],
+    raw_hits_by_qid: Dict[str, Dict[int, List[Tuple[ParsedChunk, float]]]],
+    per_question_records: List[Dict[str, Any]],
+    *,
+    anchor_match_mode: str,
+    eff_use_query_instruction: bool,
+    k_values: Sequence[int],
+) -> Dict[str, Any]:
+    """
+    Runs a separate untimed post-pass for `--retriever reranked` to verify
+    `retrieve()` vs `retrieve_with_diagnostics()` parity, measure isolated
+    sub-stage timings (`stage1_pool_ms`, `window_prep_ms`, `ce_score_pairs_ms`,
+    `parent_maxsim_rank_ms`), collect pair-expansion statistics, and check
+    read-only window-level required gold evidence availability without mutating
+    `ParsedChunk` objects or primary metrics.
+    """
+    from utils.reranker import (
+        _QueryPairBudgetAdapter,
+        _build_query_dependent_window_config,
+        _expand_parent_windows,
+    )
+
+    max_k = max(k_values)
+    parity_mismatches: List[str] = []
+    stage1_latencies: List[float] = []
+    window_prep_latencies: List[float] = []
+    ce_score_latencies: List[float] = []
+    maxsim_rank_latencies: List[float] = []
+
+    candidate_parents_per_q: List[int] = []
+    scored_pairs_per_q: List[int] = []
+    expansion_mult_per_q: List[float] = []
+    lexical_only_per_q: List[int] = []
+    all_pair_tokens: List[int] = []
+    total_reused_windows = 0
+    total_adaptive_windows = 0
+    total_lexical_only_windows = 0
+    oversized_pairs_total = 0
+    unique_parents_all_ok = True
+    per_question_expansion: List[Dict[str, Any]] = []
+
+    ans_req_ev_total = 0
+    ans_req_ev_parent_pool = 0
+    ans_req_ev_window_union = 0
+    ans_req_ev_single_window = 0
+    ans_req_ev_split_broken = 0
+    split_broken_details: List[Dict[str, Any]] = []
+    winning_win_avail_by_k: Dict[str, Dict[str, int]] = {
+        f"@{k}": {"parent_topk_strict_ev": 0, "winning_window_topk_strict_ev": 0}
+        for k in k_values
+    }
+
+    hybrid_ret = retriever.hybrid_retriever
+    ce = retriever.reranker
+    max_joint = int(ce.config.max_tokens)
+
+    for idx, q in enumerate(questions):
+        qid = q["question_id"]
+        q_text = q["question"]
+        cleaned_q = q_text.strip()
+
+        diag_max = retriever.retrieve_with_diagnostics(q_text, top_k=max_k)
+        for k_val in k_values:
+            diag_k = diag_max[:k_val]
+            primary_k = raw_hits_by_qid[qid][k_val]
+            if len(diag_k) != len(primary_k) or any(
+                id(dh.chunk) != id(ph[0])
+                or not math.isclose(float(dh.score), float(ph[1]), rel_tol=0.0, abs_tol=1e-5)
+                for dh, ph in zip(diag_k, primary_k)
+            ):
+                parity_mismatches.append(f"{qid}@{k_val}")
+
+        diag_hits_by_id = {id(dh.chunk): dh for dh in diag_max}
+        per_question_records[idx]["rerank_diagnostics"] = [
+            {
+                "rank": r_idx + 1,
+                "document_id": sidecar_by_id[id(dh.chunk)].document_id,
+                "pdf_page": int(dh.chunk.page_number),
+                "chunk_id": dh.chunk.chunk_id,
+                "score": float(dh.score),
+                "stage1_rrf_rank": dh.stage1_rrf_rank,
+                "stage1_rrf_score": float(dh.stage1_rrf_score),
+                "bm25_rank": dh.bm25_rank,
+                "tfidf_rank": dh.tfidf_rank,
+                "dense_rank": dh.dense_rank,
+                "bm25_rrf": float(dh.bm25_rrf),
+                "tfidf_rrf": float(dh.tfidf_rrf),
+                "dense_rrf": float(dh.dense_rrf),
+                "bm25_score": dh.bm25_score,
+                "tfidf_score": dh.tfidf_score,
+                "dense_score": dh.dense_score,
+                "best_dense_window_id": dh.best_dense_window_id,
+                "best_rerank_window_id": dh.best_rerank_window_id,
+                "best_rerank_window_index": dh.best_rerank_window_index,
+                "best_rerank_pair_token_count": dh.best_rerank_pair_token_count,
+                "scored_window_count": dh.scored_window_count,
+                "rerank_window_source": dh.rerank_window_source,
+            }
+            for r_idx, dh in enumerate(diag_max)
+        ]
+
+        # Isolated sub-stage timings + window-level gold check
+        t_s1 = time.perf_counter()
+        stage1_hits = (
+            hybrid_ret.retrieve_candidate_pool(
+                cleaned_q, use_query_instruction=eff_use_query_instruction
+            )
+            if cleaned_q
+            else []
+        )
+        stage1_latencies.append((time.perf_counter() - t_s1) * 1000.0)
+
+        t_wp = time.perf_counter()
+        unique_candidates = []
+        seen_pids: Set[int] = set()
+        for s1_r, hit in enumerate(stage1_hits, start=1):
+            pid = id(hit.chunk)
+            if pid in seen_pids:
+                unique_parents_all_ok = False
+                continue
+            seen_pids.add(pid)
+            p_idx = retriever._parent_index_by_id.get(pid, hit.parent_index)
+            unique_candidates.append((s1_r, p_idx, hit))
+
+        exp_windows = []
+        if unique_candidates:
+            q_pair_overhead = ce.count_pair_tokens(cleaned_q, "")
+            rem_budget = max_joint - q_pair_overhead
+            pair_adapter = _QueryPairBudgetAdapter(ce, cleaned_q)
+            acfg = _build_query_dependent_window_config(rem_budget)
+            for s1_r, p_idx, hit in unique_candidates:
+                exp_windows.extend(
+                    _expand_parent_windows(
+                        cleaned_q,
+                        hit,
+                        p_idx,
+                        s1_r,
+                        reranker=ce,
+                        prebuilt_windows=retriever._prebuilt_windows_by_parent_id.get(
+                            id(hit.chunk)
+                        ),
+                        pair_adapter=pair_adapter,
+                        adaptive_window_config=acfg,
+                    )
+                )
+        window_prep_latencies.append((time.perf_counter() - t_wp) * 1000.0)
+
+        t_ce = time.perf_counter()
+        pairs = [(cleaned_q, ew.window.text) for ew in exp_windows]
+        ce_scores = (
+            ce.score_pairs(pairs, batch_size=retriever.batch_size) if pairs else []
+        )
+        ce_score_latencies.append((time.perf_counter() - t_ce) * 1000.0)
+
+        t_rk = time.perf_counter()
+        pooled: Dict[int, Tuple[float, int, Any, int]] = {}
+        for ew, raw_sc in zip(exp_windows, ce_scores):
+            pid = id(ew.parent_chunk)
+            sc = float(raw_sc)
+            cur = pooled.get(pid)
+            if cur is None or sc > cur[0] or (sc == cur[0] and ew.window.window_index < cur[3]):
+                pooled[pid] = (
+                    sc,
+                    (cur[1] + 1 if cur is not None else 1),
+                    ew,
+                    ew.window.window_index,
+                )
+            else:
+                pooled[pid] = (cur[0], cur[1] + 1, cur[2], cur[3])
+        ranked_p = sorted(pooled.values(), key=lambda tup: (-tup[0], tup[2].parent_index))
+        _ = ranked_p[:max_k]
+        maxsim_rank_latencies.append((time.perf_counter() - t_rk) * 1000.0)
+
+        n_cands = len(unique_candidates)
+        n_pairs = len(exp_windows)
+        lex_only_cnt = sum(1 for _, _, h in unique_candidates if h.dense_rank is None)
+        q_reused = sum(1 for ew in exp_windows if ew.window_source == "prebuilt_bge_reused")
+        q_adapt = sum(1 for ew in exp_windows if ew.window_source == "adaptive_rewindowed")
+        q_lexw = sum(1 for ew in exp_windows if ew.window_source == "lexical_only_windowed")
+        q_ptoks = [ew.pair_token_count for ew in exp_windows]
+        q_oversized = sum(1 for pt in q_ptoks if pt > max_joint)
+
+        total_reused_windows += q_reused
+        total_adaptive_windows += q_adapt
+        total_lexical_only_windows += q_lexw
+        oversized_pairs_total += q_oversized
+        candidate_parents_per_q.append(n_cands)
+        scored_pairs_per_q.append(n_pairs)
+        expansion_mult_per_q.append(n_pairs / n_cands if n_cands else 0.0)
+        lexical_only_per_q.append(lex_only_cnt)
+        all_pair_tokens.extend(q_ptoks)
+
+        per_question_expansion.append(
+            {
+                "question_id": qid,
+                "candidate_parents": n_cands,
+                "lexical_only_candidates": lex_only_cnt,
+                "scored_pairs": n_pairs,
+                "pair_expansion_multiplier": n_pairs / n_cands if n_cands else 0.0,
+                "reused_bge_windows": q_reused,
+                "adaptive_rewindowed": q_adapt,
+                "lexical_only_windowed": q_lexw,
+                "max_joint_tokens": max(q_ptoks) if q_ptoks else 0,
+                "oversized_pairs": q_oversized,
+            }
+        )
+
+        # Read-only window-level gold evidence check (never mutates ParsedChunk or primary metrics)
+        if q["answerable"]:
+            parent_pool_metas = [sidecar_by_id[id(h.chunk)] for _, _, h in unique_candidates]
+            all_win_metas = [
+                ChunkMeta(
+                    document_id=sidecar_by_id[id(ew.parent_chunk)].document_id,
+                    global_idx=i,
+                    global_chunk_key=ew.window.window_id,
+                    pdf_page=int(ew.parent_chunk.page_number),
+                    section=ew.parent_chunk.section,
+                    is_table=bool(ew.parent_chunk.is_table),
+                    norm_text=normalize_for_eval(ew.window.text),
+                )
+                for i, ew in enumerate(exp_windows)
+            ]
+            req_evs = [ev for ev in q["gold_evidence"] if ev["requirement"] == "required"]
+            for ev in req_evs:
+                ans_req_ev_total += 1
+                p_ok = bool(evaluate_evidence_against_metas(ev, parent_pool_metas)["strict_match"])
+                w_union_ok = bool(evaluate_evidence_against_metas(ev, all_win_metas)["strict_match"])
+                single_ok = any(
+                    bool(evaluate_evidence_against_metas(ev, [wm])["strict_match"])
+                    for wm in all_win_metas
+                )
+                if p_ok:
+                    ans_req_ev_parent_pool += 1
+                if w_union_ok:
+                    ans_req_ev_window_union += 1
+                if single_ok:
+                    ans_req_ev_single_window += 1
+                if p_ok and not w_union_ok:
+                    ans_req_ev_split_broken += 1
+                    split_broken_details.append(
+                        {
+                            "question_id": qid,
+                            "evidence_id": ev["evidence_id"],
+                            "document_id": ev["document_id"],
+                            "pdf_page": ev["pdf_page"],
+                        }
+                    )
+
+            for k_val in k_values:
+                k_hits = raw_hits_by_qid[qid][k_val]
+                k_parent_metas = [sidecar_by_id[id(ch)] for ch, _ in k_hits]
+                k_win_metas = []
+                for w_i, (ch, _) in enumerate(k_hits):
+                    dh = diag_hits_by_id.get(id(ch))
+                    w_txt = dh.best_rerank_window_text if dh is not None else ch.text
+                    k_win_metas.append(
+                        ChunkMeta(
+                            document_id=sidecar_by_id[id(ch)].document_id,
+                            global_idx=w_i,
+                            global_chunk_key=dh.best_rerank_window_id if dh is not None else ch.chunk_id,
+                            pdf_page=int(ch.page_number),
+                            section=ch.section,
+                            is_table=bool(ch.is_table),
+                            norm_text=normalize_for_eval(w_txt),
+                        )
+                    )
+                for ev in req_evs:
+                    if evaluate_evidence_against_metas(ev, k_parent_metas)["strict_match"]:
+                        winning_win_avail_by_k[f"@{k_val}"]["parent_topk_strict_ev"] += 1
+                    if evaluate_evidence_against_metas(ev, k_win_metas)["strict_match"]:
+                        winning_win_avail_by_k[f"@{k_val}"]["winning_window_topk_strict_ev"] += 1
+
+    if parity_mismatches:
+        raise AssertionError(
+            f"Parity failure between reranked retrieve() and retrieve_with_diagnostics() for: {parity_mismatches}"
+        )
+
+    def _fmean(vals: Sequence[float]) -> float:
+        return float(sum(vals) / len(vals)) if vals else 0.0
+
+    rerank_summary = {
+        "diagnostics_parity_verified": True,
+        "unique_parents_verified": unique_parents_all_ok,
+        "oversized_pairs_total": oversized_pairs_total,
+        "candidate_parents_mean": _fmean(candidate_parents_per_q),
+        "candidate_parents_min": min(candidate_parents_per_q) if candidate_parents_per_q else 0,
+        "candidate_parents_max": max(candidate_parents_per_q) if candidate_parents_per_q else 0,
+        "lexical_only_candidates_mean": _fmean(lexical_only_per_q),
+        "scored_pairs_mean": _fmean(scored_pairs_per_q),
+        "scored_pairs_min": min(scored_pairs_per_q) if scored_pairs_per_q else 0,
+        "scored_pairs_max": max(scored_pairs_per_q) if scored_pairs_per_q else 0,
+        "pair_expansion_multiplier_mean": _fmean(expansion_mult_per_q),
+        "window_sources_total": {
+            "prebuilt_bge_reused": total_reused_windows,
+            "adaptive_rewindowed": total_adaptive_windows,
+            "lexical_only_windowed": total_lexical_only_windows,
+        },
+        "pair_token_distribution": _score_summary([float(t) for t in all_pair_tokens]),
+        "window_level_evidence_diagnostics": {
+            "answerable_required_evidence_total": ans_req_ev_total,
+            "parent_pool_strict_available": ans_req_ev_parent_pool,
+            "ce_window_union_strict_available": ans_req_ev_window_union,
+            "single_ce_window_strict_available": ans_req_ev_single_window,
+            "broken_by_adaptive_window_split": ans_req_ev_split_broken,
+            "split_broken_details": split_broken_details,
+            "topk_parent_vs_winning_window_strict": winning_win_avail_by_k,
+        },
+        "per_question_expansion": per_question_expansion,
+        "substage_latency_ms": {
+            "stage1_hybrid_pool_ms": _latency_summary(stage1_latencies),
+            "window_prep_ms": _latency_summary(window_prep_latencies),
+            "ce_score_pairs_ms": _latency_summary(ce_score_latencies),
+            "parent_maxsim_rank_ms": _latency_summary(maxsim_rank_latencies),
+        },
+    }
+    return rerank_summary
+
+
 def run_retrieval_evaluation(
     *,
     split: str = "dev",
@@ -1456,15 +1856,20 @@ def run_retrieval_evaluation(
     dense_cache: Any = None,
     hybrid_lexical_retriever: Any = None,
     hybrid_dense_retriever: Any = None,
+    rerank_model: Optional[str] = None,
+    rerank_batch_size: Optional[int] = None,
+    rerank_expected_model_sha256: Optional[str] = None,
+    rerank_expected_tokenizer_sha256: Optional[str] = None,
+    cross_encoder: Any = None,
     parser_fn=None,
 ) -> Dict[str, Any]:
     """
     Runs end-to-end verification, corpus parsing/indexing, retrieval timing,
     metric aggregation, prefix consistency check, and optional diagnostics.
     """
-    if retriever_type not in ("lexical", "dense", "hybrid"):
+    if retriever_type not in ("lexical", "dense", "hybrid", "reranked"):
         raise ValueError(
-            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical', 'dense', or 'hybrid'."
+            f"Unsupported retriever_type {retriever_type!r}; expected 'lexical', 'dense', 'hybrid', or 'reranked'."
         )
     if dense_query_instruction not in ("default", "enabled", "disabled"):
         raise ValueError(
@@ -1480,6 +1885,20 @@ def run_retrieval_evaluation(
         raise ValueError(
             "dense_query_instruction ('enabled'/'disabled') is only valid with retriever_type='dense'."
         )
+    if retriever_type != "reranked" and any(
+        v is not None
+        for v in (
+            rerank_model,
+            rerank_batch_size,
+            rerank_expected_model_sha256,
+            rerank_expected_tokenizer_sha256,
+            cross_encoder,
+        )
+    ):
+        raise ValueError(
+            "Reranker options (rerank_model, rerank_batch_size, expected SHA-256 digests, cross_encoder) "
+            "are only valid with retriever_type='reranked'."
+        )
 
     dense_qi_override = _resolve_dense_query_instruction_flag(dense_query_instruction)
     hybrid_use_qi = hybrid_query_instruction == "enabled"
@@ -1488,7 +1907,7 @@ def run_retrieval_evaluation(
     if not k_values or any(k <= 0 for k in k_values):
         raise ValueError(f"top_k values must be positive integers; got {top_k_values}")
 
-    if retriever_type == "hybrid":
+    if retriever_type in ("hybrid", "reranked"):
         from utils.hybrid_retriever import (
             _validate_positive_int,
             _validate_rrf_constant,
@@ -1506,6 +1925,11 @@ def run_retrieval_evaluation(
             raise ValueError(
                 f"max top_k ({max(k_values)}) cannot exceed candidate_depth ({cd})."
             )
+    if retriever_type == "reranked" and rerank_batch_size is not None:
+        if isinstance(rerank_batch_size, bool) or not isinstance(rerank_batch_size, int) or rerank_batch_size < 1:
+            raise ValueError(
+                f"rerank_batch_size must be a positive integer, got {rerank_batch_size!r}."
+            )
 
     ds_path = dataset_path or DEFAULT_DATASET_PATHS.get(split)
     if ds_path is None:
@@ -1515,6 +1939,7 @@ def run_retrieval_evaluation(
     dataset, dataset_sha = load_and_validate_dataset(ds_path, split, verified_docs)
     questions = dataset["questions"]
 
+    mem_before_index = _read_process_memory_mb()
     _, sidecar_by_id, retriever, corpus_info = build_corpus_index(
         verified_docs,
         max_chunk_chars=max_chunk_chars,
@@ -1533,7 +1958,13 @@ def run_retrieval_evaluation(
         hybrid_use_query_instruction=hybrid_use_qi,
         hybrid_lexical_retriever=hybrid_lexical_retriever,
         hybrid_dense_retriever=hybrid_dense_retriever,
+        rerank_model=rerank_model,
+        rerank_batch_size=rerank_batch_size,
+        rerank_expected_model_sha256=rerank_expected_model_sha256,
+        rerank_expected_tokenizer_sha256=rerank_expected_tokenizer_sha256,
+        cross_encoder=cross_encoder,
     )
+    mem_after_index = _read_process_memory_mb()
 
     parser_ceiling = compute_parser_evidence_ceiling(questions, sidecar_by_id)
     filtered_sidecar = {
@@ -1572,6 +2003,7 @@ def run_retrieval_evaluation(
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             latencies_by_k[k].append(elapsed_ms)
             raw_hits_by_qid[qid][k] = hits_k
+    mem_after_primary = _read_process_memory_mb()
 
     # 2. Evaluation matching, contamination, and prefix consistency (excluded from query latency)
     t_eval_start = time.perf_counter()
@@ -1606,6 +2038,7 @@ def run_retrieval_evaluation(
     # 2b. Separate non-timed diagnostic parity pass + component breakdown
     dense_diag_summary: Optional[Dict[str, Any]] = None
     hybrid_diag_summary: Optional[Dict[str, Any]] = None
+    rerank_diag_summary: Optional[Dict[str, Any]] = None
     candidate_pool_diag: Optional[Dict[str, Any]] = None
 
     if retriever_type == "dense" and hasattr(retriever, "retrieve_with_diagnostics"):
@@ -1781,6 +2214,27 @@ def run_retrieval_evaluation(
             "rrf_fusion_ms": _latency_summary(fusion_latencies),
         }
 
+    elif retriever_type == "reranked" and hasattr(retriever, "retrieve_with_diagnostics"):
+        candidate_pool_diag = _compute_hybrid_candidate_pool_diagnostics(
+            questions,
+            retriever.hybrid_retriever,
+            sidecar_by_id,
+            raw_hits_by_qid,
+            anchor_match_mode=anchor_match_mode,
+            eff_use_query_instruction=hybrid_use_qi,
+            k_values=k_values,
+        )
+        rerank_diag_summary = _compute_rerank_diagnostics(
+            questions,
+            retriever,
+            sidecar_by_id,
+            raw_hits_by_qid,
+            per_question_records,
+            anchor_match_mode=anchor_match_mode,
+            eff_use_query_instruction=hybrid_use_qi,
+            k_values=k_values,
+        )
+
     # 3. Aggregate metrics & per-category breakdown
     aggregate_by_k: Dict[str, Any] = {}
     for k in k_values:
@@ -1915,6 +2369,47 @@ def run_retrieval_evaluation(
             "anchor_match_mode": anchor_match_mode,
             "hybrid_stats": hstats,
         }
+    elif retriever_type == "reranked":
+        rstats = (
+            retriever.get_index_stats()
+            if hasattr(retriever, "get_index_stats")
+            else corpus_info.get("rerank_stats", {})
+        )
+        hstats = (rstats or {}).get("stage1_hybrid_stats") or {}
+        rmeta = (rstats or {}).get("reranker_metadata") or {}
+        retrieval_config = {
+            "retriever_type": "reranked",
+            "retriever_class": "RerankedChunkRetriever",
+            "parser_function": "parse_pdf_to_chunks",
+            "max_chunk_chars": max_chunk_chars,
+            "overlap_chars": overlap_chars,
+            "exclude_references": corpus_info["exclude_references"],
+            "total_parsed_chunks": corpus_info["total_parsed_chunks"],
+            "indexed_chunks": corpus_info["indexed_chunks"],
+            "excluded_references_chunks": corpus_info["excluded_references_chunks"],
+            "stage1_fusion_method": hstats.get("fusion_method", "weighted_rrf"),
+            "weights": hstats.get(
+                "weights",
+                {
+                    "bm25_weight": float(bm25_weight),
+                    "tfidf_weight": float(tfidf_weight),
+                    "dense_weight": float(dense_weight),
+                },
+            ),
+            "signal_mass_share": hstats.get("signal_mass_share"),
+            "rrf_constant": hstats.get("rrf_constant", float(rrf_constant)),
+            "candidate_depth": hstats.get("candidate_depth", int(candidate_depth)),
+            "hybrid_query_instruction_mode": hybrid_query_instruction,
+            "use_query_instruction_effective": hybrid_use_qi,
+            "cross_encoder_uses_query_instruction": False,
+            "batch_size": (rstats or {}).get("batch_size"),
+            "min_passage_tokens": (rstats or {}).get("min_passage_tokens"),
+            "reranker_metadata": rmeta,
+            "rerank_stats": rstats,
+            "min_score": None,
+            "top_k_values": list(k_values),
+            "anchor_match_mode": anchor_match_mode,
+        }
     else:
         retrieval_config = {
             "retriever_type": "lexical",
@@ -1977,6 +2472,31 @@ def run_retrieval_evaluation(
             timing_block["cache_lookup_ms"] = dstats.get("cache_lookup_ms")
         if hybrid_diag_summary is not None:
             timing_block["hybrid_component_breakdown"] = hybrid_diag_summary
+    elif retriever_type == "reranked":
+        rstats = (
+            retriever.get_index_stats()
+            if hasattr(retriever, "get_index_stats")
+            else corpus_info.get("rerank_stats", {})
+        )
+        hstats = (rstats or {}).get("stage1_hybrid_stats") or {}
+        timing_block["lexical_index_build_ms"] = hstats.get("lexical_index_build_ms")
+        timing_block["dense_index_build_ms"] = hstats.get("dense_index_build_ms")
+        dstats = hstats.get("dense_stats") or {}
+        if dstats:
+            timing_block["window_generation_ms"] = dstats.get("window_generation_ms")
+            timing_block["cache_lookup_ms"] = dstats.get("cache_lookup_ms")
+        if rerank_diag_summary is not None:
+            timing_block["rerank_substage_breakdown"] = rerank_diag_summary.get("substage_latency_ms")
+            timing_block["rerank_diagnostics_summary"] = {
+                k: v for k, v in rerank_diag_summary.items() if k != "substage_latency_ms"
+            }
+        mem_after_diag = _read_process_memory_mb()
+        timing_block["memory_mb"] = {
+            "before_index_build": mem_before_index,
+            "after_index_build": mem_after_index,
+            "after_primary_eval": mem_after_primary,
+            "after_diagnostics": mem_after_diag,
+        }
 
     return {
         "schema_version": "1.2",
@@ -2068,14 +2588,18 @@ def save_report_json(
                 "default": "dense_default",
             }
             mode_slug = slug_map.get(qi_mode, f"dense_{qi_mode}")
-        elif rtype == "hybrid":
+        elif rtype in ("hybrid", "reranked"):
             w = rcfg.get("weights", {})
             def _num_slug(v: Any) -> str:
                 return f"{float(v):g}".replace(".", "p")
             bw_s = _num_slug(w.get("bm25_weight", 1.0))
             tw_s = _num_slug(w.get("tfidf_weight", 1.0))
             dw_s = _num_slug(w.get("dense_weight", 1.0))
-            mode_slug = f"hybrid_b{bw_s}_t{tw_s}_d{dw_s}"
+            if rtype == "reranked":
+                bs_val = rcfg.get("batch_size") or 8
+                mode_slug = f"reranked_b{bw_s}_t{tw_s}_d{dw_s}_bs{bs_val}"
+            else:
+                mode_slug = f"hybrid_b{bw_s}_t{tw_s}_d{dw_s}"
         else:
             mode_slug = "lexical"
         candidate = out_dir / f"{split}_{ts}_{sha}_{mode_slug}.json"
@@ -2118,7 +2642,12 @@ def format_console_report(report: Dict[str, Any]) -> str:
             else (
                 f" | weights={rcfg.get('weights')} k_rrf={rcfg.get('rrf_constant')} "
                 f"depth={rcfg.get('candidate_depth')} qi={rcfg.get('use_query_instruction_effective')}"
-                if rcfg.get("retriever_type") == "hybrid"
+                + (
+                    f" | reranker={rcfg.get('reranker_metadata', {}).get('model_name')} bs={rcfg.get('batch_size')}"
+                    if rcfg.get("retriever_type") == "reranked"
+                    else ""
+                )
+                if rcfg.get("retriever_type") in ("hybrid", "reranked")
                 else ""
             )
         )
@@ -2152,6 +2681,15 @@ def format_console_report(report: Dict[str, Any]) -> str:
             )
         else:
             lines.append("Hybrid dense component: disabled (dense_weight=0.0, model_initialized=False)")
+    elif rcfg.get("retriever_type") == "reranked" and rcfg.get("rerank_stats"):
+        rs = rcfg["rerank_stats"]
+        rm = rs.get("reranker_metadata", {})
+        ds_info = (rs.get("stage1_hybrid_stats") or {}).get("dense_stats") or {}
+        cs = ds_info.get("cache_stats", {})
+        lines.append(
+            f"Cross-encoder: model={rm.get('model_name')} (initialized={rm.get('model_initialized')}), "
+            f"batch_size={rs.get('batch_size')}, bge_cache_hits={cs.get('hits')}/{ds_info.get('total_windows')}"
+        )
 
     ceil = report["parser_evidence_ceiling"]
     lines.append("\n--- Parser Evidence Coverage Ceiling (Pre-Ranking) ---")
@@ -2268,7 +2806,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--overlap-chars", type=int, default=150)
     parser.add_argument(
         "--retriever",
-        choices=("lexical", "dense", "hybrid"),
+        choices=("lexical", "dense", "hybrid", "reranked"),
         default="lexical",
         help="Retriever implementation to evaluate (default: lexical)",
     )
@@ -2282,37 +2820,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--bm25-weight",
         type=float,
         default=None,
-        help="BM25 RRF weight (default: 1.0; only for --retriever hybrid)",
+        help="BM25 RRF weight (default: 1.0; only for --retriever hybrid/reranked)",
     )
     parser.add_argument(
         "--tfidf-weight",
         type=float,
         default=None,
-        help="TF-IDF RRF weight (default: 1.0; only for --retriever hybrid)",
+        help="TF-IDF RRF weight (default: 1.0; only for --retriever hybrid/reranked)",
     )
     parser.add_argument(
         "--dense-weight",
         type=float,
         default=None,
-        help="Dense RRF weight (default: 1.0; only for --retriever hybrid)",
+        help="Dense RRF weight (default: 1.0 for hybrid, 3.0 for reranked)",
     )
     parser.add_argument(
         "--rrf-constant",
         type=float,
         default=None,
-        help="RRF smoothing constant k > 0 (default: 60.0; only for --retriever hybrid)",
+        help="RRF smoothing constant k > 0 (default: 60.0; only for --retriever hybrid/reranked)",
     )
     parser.add_argument(
         "--candidate-depth",
         type=int,
         default=None,
-        help="Per-signal candidate depth >= max(top-k) (default: 30; only for --retriever hybrid)",
+        help="Per-signal candidate depth >= max(top-k) (default: 30; only for --retriever hybrid/reranked)",
     )
     parser.add_argument(
         "--hybrid-query-instruction",
         choices=("enabled", "disabled"),
         default=None,
-        help="Hybrid dense query instruction mode (default: enabled; only for --retriever hybrid)",
+        help="Hybrid Stage-1 dense query instruction mode (default: enabled; only for --retriever hybrid/reranked)",
+    )
+    parser.add_argument(
+        "--rerank-model",
+        type=str,
+        default=None,
+        help="Cross-encoder model name (default: Xenova/ms-marco-MiniLM-L-6-v2; only for --retriever reranked)",
+    )
+    parser.add_argument(
+        "--rerank-batch-size",
+        type=int,
+        default=None,
+        help="Cross-encoder inference batch size (default: 8; only for --retriever reranked)",
+    )
+    parser.add_argument(
+        "--rerank-expected-model-sha256",
+        type=str,
+        default=None,
+        help="Optional expected SHA-256 hex digest for cross-encoder ONNX file (--retriever reranked only)",
+    )
+    parser.add_argument(
+        "--rerank-expected-tokenizer-sha256",
+        type=str,
+        default=None,
+        help="Optional expected SHA-256 hex digest for cross-encoder tokenizer.json (--retriever reranked only)",
     )
     parser.add_argument(
         "--no-exclude-references",
@@ -2366,12 +2928,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.candidate_depth,
         args.hybrid_query_instruction,
     )
-    if args.retriever != "hybrid" and any(v is not None for v in hybrid_flags):
+    if args.retriever not in ("hybrid", "reranked") and any(v is not None for v in hybrid_flags):
         parser.error(
             "Hybrid options (--bm25-weight, --tfidf-weight, --dense-weight, "
-            "--rrf-constant, --candidate-depth, --hybrid-query-instruction) can only be used with --retriever hybrid"
+            "--rrf-constant, --candidate-depth, --hybrid-query-instruction) can only be used with --retriever hybrid or reranked"
         )
 
+    rerank_flags = (
+        args.rerank_model,
+        args.rerank_batch_size,
+        args.rerank_expected_model_sha256,
+        args.rerank_expected_tokenizer_sha256,
+    )
+    if args.retriever != "reranked" and any(v is not None for v in rerank_flags):
+        parser.error(
+            "Reranker options (--rerank-model, --rerank-batch-size, "
+            "--rerank-expected-model-sha256, --rerank-expected-tokenizer-sha256) "
+            "can only be used with --retriever reranked"
+        )
+
+    default_dw = 3.0 if args.retriever == "reranked" else 1.0
     report = run_retrieval_evaluation(
         split=args.split,
         dataset_path=args.dataset,
@@ -2385,12 +2961,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dense_query_instruction=args.dense_query_instruction,
         bm25_weight=1.0 if args.bm25_weight is None else args.bm25_weight,
         tfidf_weight=1.0 if args.tfidf_weight is None else args.tfidf_weight,
-        dense_weight=1.0 if args.dense_weight is None else args.dense_weight,
+        dense_weight=default_dw if args.dense_weight is None else args.dense_weight,
         rrf_constant=60.0 if args.rrf_constant is None else args.rrf_constant,
         candidate_depth=30 if args.candidate_depth is None else args.candidate_depth,
         hybrid_query_instruction=(
             "enabled" if args.hybrid_query_instruction is None else args.hybrid_query_instruction
         ),
+        rerank_model=args.rerank_model,
+        rerank_batch_size=args.rerank_batch_size,
+        rerank_expected_model_sha256=args.rerank_expected_model_sha256,
+        rerank_expected_tokenizer_sha256=args.rerank_expected_tokenizer_sha256,
         include_ungated_diagnostics=args.include_ungated_diagnostics,
     )
     print(format_console_report(report))

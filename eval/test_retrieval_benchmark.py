@@ -1008,5 +1008,251 @@ class TestHybridEvaluatorExtension(unittest.TestCase):
                 evaluator_main(["--retriever", "dense", "--candidate-depth", "20"])
 
 
+class TestRerankedEvaluatorExtension(unittest.TestCase):
+    def test_reranked_evaluator_pool_parity_parent_metrics_sha_flags_and_cli(self):
+        import numpy as np
+        from unittest import mock
+        from utils.embedding_cache import PassageEmbeddingCache
+        from utils.embedding_windows import WindowConfig
+        from utils.embeddings import BaseTextEmbedder, EmbeddingModelConfig
+        from utils.reranker import (
+            BaseCrossEncoder,
+            CrossEncoderModelConfig,
+            CrossEncoderValidationError,
+        )
+
+        class _RerankMockEmbedder(BaseTextEmbedder):
+            def __init__(self):
+                self._cfg = EmbeddingModelConfig(
+                    model_name="mock-bge",
+                    hf_repo="mock/bge",
+                    revision="rev-rer",
+                    model_file="m.onnx",
+                    precision="fp32",
+                    embedding_dim=4,
+                    max_tokens=64,
+                    query_instruction="PREF: ",
+                    use_query_instruction=True,
+                    cache_dir=Path("/tmp/mock-rer"),
+                )
+
+            @property
+            def config(self):
+                return self._cfg
+
+            def count_tokens(self, text: str, *, is_query: bool = False, use_query_instruction=None) -> int:
+                return len(text.split()) + 2 + (2 if is_query else 0)
+
+            def _unit(self, arr):
+                v = np.asarray(arr, dtype=np.float32)
+                return (v / np.linalg.norm(v)).astype(np.float32)
+
+            def embed_query(self, text: str, *, use_query_instruction=None) -> np.ndarray:
+                return self._unit([1.0, 0.0, 0.0, 0.0])
+
+            def embed_passages(self, texts, batch_size=None) -> np.ndarray:
+                rows = []
+                for t in texts:
+                    if "decoy passage" in t.lower():
+                        rows.append(self._unit([1.0, 0.0, 0.0, 0.0]))
+                    else:
+                        rows.append(self._unit([0.2, 1.0, 0.0, 0.0]))
+                return np.stack(rows, axis=0) if rows else np.empty((0, 4), dtype=np.float32)
+
+            def get_metadata(self):
+                return {"model_name": self._cfg.model_name, "model_initialized": True}
+
+        class _MockCrossEncoder(BaseCrossEncoder):
+            def __init__(self, expected_logit_for_gold=3.5):
+                self._cfg = CrossEncoderModelConfig(
+                    model_name="Xenova/ms-marco-MiniLM-L-6-v2",
+                    hf_repo="Xenova/ms-marco-MiniLM-L-6-v2",
+                    revision="mock-rev",
+                    model_file="onnx/model.onnx",
+                    precision="fp32",
+                    max_tokens=64,
+                    default_batch_size=8,
+                )
+                self._gold_score = expected_logit_for_gold
+
+            @property
+            def config(self):
+                return self._cfg
+
+            def count_pair_tokens(self, query: str, passage: str) -> int:
+                return len(query.split()) + len(passage.split()) + 3
+
+            def score_pairs(self, pairs, *, batch_size=None):
+                out = []
+                for _, p in pairs:
+                    if "target scientific confirmation" in p.lower():
+                        out.append(self._gold_score)
+                    else:
+                        out.append(-2.0)
+                return out
+
+            def get_metadata(self):
+                return {"model_name": self._cfg.model_name, "model_initialized": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf_path = root / "docR.pdf"
+            doc = pymupdf.open()
+            for i in range(4):
+                p = doc.new_page()
+                p.insert_text((72, 72), f"Page {i + 1}")
+            doc.save(pdf_path)
+            doc.close()
+
+            sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "documents": [
+                        {"document_id": "doc_r", "split": "dev", "path": str(pdf_path), "pages": 4, "sha256": sha}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            # Decoy sweeps Stage-1 BM25, TF-IDF, and Dense ranks (#1 in H3), while c_gold holds
+            # paraphrased target in window 1 and is lifted to rank #1 ONLY by Stage-2 cross-encoder!
+            c_decoy = ParsedChunk(chunk_id="c_dec", paper_title="Synth R", section="Methodology", page_number=1, text="decoy passage find target evidence concept " * 2)
+            c_gold = ParsedChunk(chunk_id="c_gld", paper_title="Synth R", section="Methodology", page_number=2, text=("filler context find evidence sentence. " * 4) + "target scientific confirmation here.")
+            c_extra = ParsedChunk(chunk_id="c_ext", paper_title="Synth R", section="Methodology", page_number=3, text="supplementary note on architecture concept")
+            synth_doc = ParsedDocument(
+                paper_title="Synth R",
+                page_count=4,
+                chunks=[c_decoy, c_gold, c_extra],
+            )
+
+            dataset = {
+                "dataset_version": "1.0.0-test",
+                "split": "dev",
+                "corpus_manifest": str(manifest_path),
+                "questions": [
+                    {
+                        "question_id": "q_r1",
+                        "question": "Find target evidence concept",
+                        "category": "semantic_paraphrase",
+                        "answerable": True,
+                        "unanswerable_type": None,
+                        "expected_answer": "ans",
+                        "gold_evidence": [
+                            _make_ev("ev_r1", "fg1", "doc_r", 2, ["target scientific confirmation"])
+                        ],
+                        "absence_verification": None,
+                        "annotation_notes": [],
+                    },
+                    {
+                        "question_id": "q_r2",
+                        "question": "Unrelated topic query",
+                        "category": "unanswerable",
+                        "unanswerable_type": "off_topic",
+                        "answerable": False,
+                        "expected_answer": "abstain",
+                        "gold_evidence": [],
+                        "absence_verification": "checked",
+                        "annotation_notes": [],
+                    },
+                ],
+            }
+            dataset_path = root / "ds_r.json"
+            dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
+
+            wcfg = WindowConfig(direct_max_content_tokens=16, target_window_content_tokens=14, overlap_content_tokens=2)
+            cache = PassageEmbeddingCache(root / "cache_r", enabled=True)
+
+            rep_h3 = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=dataset_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                retriever_type="hybrid",
+                bm25_weight=1.0,
+                tfidf_weight=1.0,
+                dense_weight=3.0,
+                candidate_depth=3,
+                dense_embedder=_RerankMockEmbedder(),
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                parser_fn=lambda *a, **kw: synth_doc,
+            )
+            rep_rer = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=dataset_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                retriever_type="reranked",
+                bm25_weight=1.0,
+                tfidf_weight=1.0,
+                dense_weight=3.0,
+                candidate_depth=3,
+                rerank_batch_size=8,
+                dense_embedder=_RerankMockEmbedder(),
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                cross_encoder=_MockCrossEncoder(),
+                parser_fn=lambda *a, **kw: synth_doc,
+            )
+
+            # Candidate-pool signature matches Stage-1 H3 identically
+            self.assertEqual(
+                rep_rer["candidate_pool_diagnostics"]["corpus_union_signature_sha256"],
+                rep_h3["candidate_pool_diagnostics"]["corpus_union_signature_sha256"],
+            )
+            # Reranked lifts c_gold to rank #1 (vs H3 decoy rank #1)
+            self.assertEqual(rep_h3["aggregate_metrics"]["@1"]["strict_evidence_anchor_recall_macro"], 0.0)
+            self.assertEqual(rep_rer["aggregate_metrics"]["@1"]["strict_evidence_anchor_recall_macro"], 1.0)
+            self.assertEqual(rep_rer["per_question"][0]["rerank_diagnostics"][0]["chunk_id"], "c_gld")
+            self.assertIn("rerank_substage_breakdown", rep_rer["timing_ms"])
+            self.assertIn("rerank_diagnostics_summary", rep_rer["timing_ms"])
+            rs = rep_rer["timing_ms"]["rerank_diagnostics_summary"]
+            self.assertTrue(rs["diagnostics_parity_verified"])
+            self.assertTrue(rs["unique_parents_verified"])
+            self.assertEqual(rs["oversized_pairs_total"], 0)
+            self.assertEqual(rs["window_level_evidence_diagnostics"]["broken_by_adaptive_window_split"], 0)
+
+            out_dir = root / "out_rer"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch("eval.retrieval_benchmark._default_external_artifact_dir", return_value=out_dir):
+                p_rer = save_report_json(rep_rer)
+            self.assertTrue(p_rer.name.endswith("_reranked_b1_t1_d3_bs8.json"))
+
+            # Verify CLI builds FastEmbedCrossEncoder and passes expected SHA-256 verification parameters
+            with mock.patch("utils.reranker.FastEmbedCrossEncoder") as mock_ce_cls:
+                mock_ce_cls.side_effect = CrossEncoderValidationError("sha mismatch verified")
+                with self.assertRaises(CrossEncoderValidationError):
+                    run_retrieval_evaluation(
+                        split="dev",
+                        dataset_path=dataset_path,
+                        manifest_path=manifest_path,
+                        top_k_values=(1, 2),
+                        retriever_type="reranked",
+                        rerank_model="Xenova/ms-marco-MiniLM-L-6-v2",
+                        rerank_batch_size=8,
+                        rerank_expected_model_sha256="deadbeef",
+                        rerank_expected_tokenizer_sha256="cafebabe",
+                        dense_embedder=_RerankMockEmbedder(),
+                        dense_window_config=wcfg,
+                        dense_cache=cache,
+                        parser_fn=lambda *a, **kw: synth_doc,
+                    )
+                mock_ce_cls.assert_called_once()
+                passed_kw = mock_ce_cls.call_args.kwargs
+                self.assertEqual(passed_kw["expected_model_sha256"], "deadbeef")
+                self.assertEqual(passed_kw["expected_tokenizer_sha256"], "cafebabe")
+                self.assertEqual(passed_kw["default_batch_size"], 8)
+
+            # Invalid CLI & API configurations rejected
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="hybrid", rerank_batch_size=8)
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="reranked", rerank_batch_size=0)
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "hybrid", "--rerank-batch-size", "8"])
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "lexical", "--rerank-expected-model-sha256", "abc"])
+
+
 if __name__ == "__main__":
     unittest.main()
