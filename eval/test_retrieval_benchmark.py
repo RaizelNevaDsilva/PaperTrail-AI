@@ -1253,6 +1253,236 @@ class TestRerankedEvaluatorExtension(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 evaluator_main(["--retriever", "lexical", "--rerank-expected-model-sha256", "abc"])
 
+    def test_reranked_with_evidence_selector_and_shared_pool_parity(self) -> None:
+        from unittest import mock
+        import numpy as np
+
+        from eval.retrieval_benchmark import evaluate_shared_rerank_pool
+        from utils.embedding_cache import PassageEmbeddingCache
+        from utils.embedding_windows import WindowConfig
+        from utils.embeddings import BaseTextEmbedder, EmbeddingModelConfig
+        from utils.evidence_selector import EvidenceSelectorConfig
+        from utils.reranker import BaseCrossEncoder, CrossEncoderModelConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "alpha.pdf"
+            p2 = root / "beta.pdf"
+            for pdf_p, label in ((p1, "Alpha Study"), (p2, "Beta Study")):
+                doc = pymupdf.open()
+                page = doc.new_page()
+                page.insert_text((72, 72), label)
+                doc.save(pdf_p)
+                doc.close()
+
+            sha1 = hashlib.sha256(p1.read_bytes()).hexdigest()
+            sha2 = hashlib.sha256(p2.read_bytes()).hexdigest()
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "documents": [
+                        {"document_id": "alpha", "split": "dev", "path": str(p1), "pages": 1, "sha256": sha1},
+                        {"document_id": "beta", "split": "dev", "path": str(p2), "pages": 1, "sha256": sha2},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+
+            a1 = ParsedChunk(chunk_id="a1", paper_title="Alpha: Fast Attention", section="Methodology", page_number=1, text="alpha primary method detail")
+            a2 = ParsedChunk(chunk_id="a2", paper_title="Alpha: Fast Attention", section="Methodology", page_number=1, text="alpha duplicate same page detail")
+            b1 = ParsedChunk(chunk_id="b1", paper_title="Beta: Sparse Attention", section="Results", page_number=1, text="beta independent method result")
+            docs_by_path = {
+                str(p1.resolve()): ParsedDocument(paper_title="Alpha: Fast Attention", page_count=1, chunks=[a1, a2]),
+                str(p2.resolve()): ParsedDocument(paper_title="Beta: Sparse Attention", page_count=1, chunks=[b1]),
+            }
+
+            dataset = {
+                "dataset_version": "1.0.0-test",
+                "split": "dev",
+                "corpus_manifest": str(manifest_path),
+                "questions": [
+                    {
+                        "question_id": "q_mp",
+                        "question": "Compare Alpha and Beta attention methods",
+                        "category": "cross_paper_comparison",
+                        "answerable": True,
+                        "unanswerable_type": None,
+                        "expected_answer": "ans",
+                        "gold_evidence": [
+                            _make_ev("ev_a", "fg_a", "alpha", 1, ["alpha primary method detail"]),
+                            _make_ev("ev_b", "fg_b", "beta", 1, ["beta independent method result"]),
+                        ],
+                        "absence_verification": None,
+                        "annotation_notes": [],
+                    },
+                ],
+            }
+            ds_path = root / "ds_sel.json"
+            ds_path.write_text(json.dumps(dataset), encoding="utf-8")
+
+            class _SelEmbedder(BaseTextEmbedder):
+                def __init__(self) -> None:
+                    self._cfg = EmbeddingModelConfig(
+                        model_name="mock-bge",
+                        hf_repo="mock/bge",
+                        revision="rev-sel",
+                        model_file="m.onnx",
+                        precision="fp32",
+                        embedding_dim=2,
+                        max_tokens=64,
+                        query_instruction="PREF: ",
+                        use_query_instruction=True,
+                        cache_dir=root / "cache_emb",
+                    )
+
+                @property
+                def config(self) -> EmbeddingModelConfig:
+                    return self._cfg
+
+                def count_tokens(self, text: str, *, is_query: bool = False, use_query_instruction=None) -> int:
+                    return max(1, len(text.split()) + 2 + (2 if is_query else 0))
+
+                def embed_query(self, text: str, *, use_query_instruction=None) -> np.ndarray:
+                    return np.array([1.0, 0.0], dtype=np.float32)
+
+                def embed_passages(self, texts, batch_size=None) -> np.ndarray:
+                    rows = []
+                    for t in texts:
+                        if "beta" in t:
+                            rows.append(np.array([0.0, 1.0], dtype=np.float32))
+                        else:
+                            rows.append(np.array([1.0, 0.0], dtype=np.float32))
+                    return np.vstack(rows)
+
+                def get_metadata(self):
+                    return {"model_name": "mock-bge", "model_initialized": True}
+
+            class _SelCE(BaseCrossEncoder):
+                def __init__(self) -> None:
+                    self._cfg = CrossEncoderModelConfig(
+                        model_name="Xenova/ms-marco-MiniLM-L-6-v2",
+                        hf_repo="Xenova/ms-marco-MiniLM-L-6-v2",
+                        revision="mock-rev",
+                        model_file="onnx/model.onnx",
+                        precision="fp32",
+                        max_tokens=64,
+                        default_batch_size=8,
+                    )
+                    self.score_calls = 0
+
+                @property
+                def config(self) -> CrossEncoderModelConfig:
+                    return self._cfg
+
+                def count_pair_tokens(self, query: str, passage: str) -> int:
+                    return len(query.split()) + len(passage.split()) + 3
+
+                def score_pairs(self, pairs, *, batch_size=None):
+                    self.score_calls += 1
+                    mapping = {
+                        "alpha primary method detail": 3.0,
+                        "alpha duplicate same page detail": 2.65,
+                        "beta independent method result": 2.0,
+                    }
+                    return [mapping[p] for _, p in pairs]
+
+                def get_metadata(self):
+                    return {"model_name": "mock-ce", "model_initialized": True}
+
+            wcfg = WindowConfig(direct_max_content_tokens=32, target_window_content_tokens=28, overlap_content_tokens=2)
+            cache = PassageEmbeddingCache(root / "cache_sel", enabled=True)
+            sel_cfg = EvidenceSelectorConfig(
+                lambda_mmr=0.75,
+                page_penalty=0.15,
+                doc_coverage_bonus=0.25,
+                enable_doc_scope_detection=True,
+            )
+
+            ce_shared = _SelCE()
+            shared_reports = evaluate_shared_rerank_pool(
+                configs=[("A_pure", None), ("D_full", sel_cfg)],
+                split="dev",
+                dataset_path=ds_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                candidate_depth=3,
+                dense_embedder=_SelEmbedder(),
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                cross_encoder=ce_shared,
+                parser_fn=lambda p, **kw: docs_by_path[str(Path(p).resolve())],
+            )
+            # Scored pool executed ONLY ONCE across both configs!
+            self.assertEqual(ce_shared.score_calls, 1)
+
+            rep_a = shared_reports["A_pure"]
+            rep_d_shared = shared_reports["D_full"]
+            self.assertEqual(rep_a["aggregate_metrics"]["@2"]["multi_paper_complete_evidence_rate"], 0.0)
+            self.assertEqual(rep_d_shared["aggregate_metrics"]["@2"]["multi_paper_complete_evidence_rate"], 1.0)
+            self.assertTrue(rep_d_shared["invariants"]["top6_equals_top10_prefix_all"] is None)  # top_k=(1,2)
+
+            rep_d_live = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=ds_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                retriever_type="reranked",
+                bm25_weight=1.0,
+                tfidf_weight=1.0,
+                dense_weight=3.0,
+                candidate_depth=3,
+                mmr_lambda=0.75,
+                page_redundancy_penalty=0.15,
+                doc_coverage_bonus=0.25,
+                dense_embedder=_SelEmbedder(),
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                cross_encoder=_SelCE(),
+                parser_fn=lambda p, **kw: docs_by_path[str(Path(p).resolve())],
+            )
+            self.assertEqual(
+                rep_d_live["aggregate_metrics"]["@2"]["strict_evidence_anchor_recall_macro"],
+                rep_d_shared["aggregate_metrics"]["@2"]["strict_evidence_anchor_recall_macro"],
+            )
+            self.assertEqual(
+                [h["chunk_id"] for h in rep_d_live["per_question"][0]["rerank_diagnostics"]],
+                ["a1", "b1"],
+            )
+            self.assertEqual(
+                [h["chunk_id"] for h in rep_d_shared["per_question"][0]["rerank_diagnostics"]],
+                ["a1", "b1"],
+            )
+            # Raw CE logits preserved in primary scores and rerank_score while selection_score differs
+            diag_b1 = rep_d_live["per_question"][0]["rerank_diagnostics"][1]
+            self.assertAlmostEqual(diag_b1["rerank_score"], 2.0, places=5)
+            self.assertEqual(diag_b1["rerank_rank"], 3)
+            self.assertEqual(diag_b1["selection_rank"], 2)
+            self.assertIsNotNone(diag_b1["selection_score"])
+            self.assertAlmostEqual(diag_b1["doc_coverage_bonus"], 0.25, places=5)
+            self.assertEqual(rep_d_live["per_question"][0]["doc_scope"]["mode"], "multi_doc")
+            self.assertIsNone(rep_a["retrieval_config"]["evidence_selector"])
+            self.assertIsNotNone(rep_d_live["retrieval_config"]["evidence_selector"])
+
+            out_dir = root / "out_sel"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch("eval.retrieval_benchmark._default_external_artifact_dir", return_value=out_dir):
+                p_live = save_report_json(rep_d_live)
+            self.assertTrue(
+                p_live.name.endswith("_reranked_b1_t1_d3_bs8_mmr0p75_pp0p15_dc0p25.json")
+            )
+
+            # Invalid CLI & API combinations rejected on non-reranked retrievers
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="hybrid", mmr_lambda=0.75)
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="dense", disable_doc_scope=True)
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "hybrid", "--mmr-lambda", "0.75"])
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "lexical", "--doc-coverage-bonus", "0.25"])
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "hybrid", "--disable-doc-scope"])
+
 
 if __name__ == "__main__":
     unittest.main()

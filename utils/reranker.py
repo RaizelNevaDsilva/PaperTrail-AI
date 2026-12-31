@@ -37,6 +37,14 @@ from utils.embedding_windows import (
     build_embedding_windows,
 )
 from utils.embeddings import BaseTextEmbedder
+from utils.evidence_selector import (
+    DocumentScopeDetector,
+    DocumentScopeResult,
+    EvidenceSelectorConfig,
+    build_parent_similarity_vectors,
+    canonical_document_key,
+    select_diverse_evidence,
+)
 from utils.hybrid_retriever import (
     DEFAULT_RRF_CONSTANT,
     HybridRetrievalHit,
@@ -163,6 +171,16 @@ class RerankRetrievalHit:
     best_rerank_pair_token_count: int
     scored_window_count: int
     rerank_window_source: str
+    rerank_score: Optional[float] = None
+    rerank_rank: Optional[int] = None
+    selection_rank: Optional[int] = None
+    selection_score: Optional[float] = None
+    norm_relevance: Optional[float] = None
+    redundancy_penalty: Optional[float] = None
+    page_penalty: Optional[float] = None
+    doc_coverage_bonus: Optional[float] = None
+    document_key: Optional[str] = None
+    doc_scope_mode: Optional[str] = None
 
 
 class BaseCrossEncoder(ABC):
@@ -811,6 +829,9 @@ class RerankedChunkRetriever:
         embedding_cache: Optional[PassageEmbeddingCache] = None,
         batch_size: Optional[int] = None,
         min_passage_tokens: int = DEFAULT_MIN_PASSAGE_TOKENS,
+        evidence_selector: Optional[EvidenceSelectorConfig] = None,
+        scope_detector: Optional[DocumentScopeDetector] = None,
+        doc_metadata_by_key: Optional[Dict[str, Dict[str, Optional[str]]]] = None,
     ) -> None:
         t_start = time.perf_counter()
 
@@ -879,19 +900,28 @@ class RerankedChunkRetriever:
             for win_list in self._prebuilt_windows_by_parent_id.values():
                 win_list.sort(key=lambda w: w.window_index)
 
+        self.evidence_selector: Optional[EvidenceSelectorConfig] = evidence_selector
+        self._parent_vectors_by_id = build_parent_similarity_vectors(
+            self.chunks, dense_ret
+        )
+        self._scope_detector: DocumentScopeDetector = (
+            scope_detector
+            if scope_detector is not None
+            else DocumentScopeDetector.build_from_chunks(
+                self.chunks, doc_metadata_by_key=doc_metadata_by_key
+            )
+        )
+        self._last_scope_result: Optional[DocumentScopeResult] = None
+
         self.index_build_ms: float = (time.perf_counter() - t_start) * 1000.0
 
-    def retrieve_with_diagnostics(
-        self,
-        query: str,
-        top_k: int = 6,
-    ) -> List[RerankRetrievalHit]:
+    def retrieve_scored_pool(self, query: str) -> List[RerankRetrievalHit]:
         """
         Execute Stage-1 H3 candidate pool generation and Stage-2 cross-encoder
-        reranking over all expanded candidate windows, returning top-`top_k`
-        unique parent chunks with complete provenance and timing metadata.
+        scoring over ALL expanded candidate windows, returning the complete
+        deduplicated pool sorted deterministically by `(-score, parent_index)`
+        prior to top-k truncation or post-reranking evidence selection.
         """
-        k = _validate_positive_int("top_k", top_k, minimum=1)
         if not isinstance(query, str):
             raise ValueError(f"Query must be a str, got {type(query).__name__}.")
         cleaned_query = query.strip()
@@ -975,10 +1005,18 @@ class RerankedChunkRetriever:
                     prev_win_idx,
                 )
 
-        reranked_hits: List[RerankRetrievalHit] = []
-        for best_score, scored_cnt, best_item, _ in best_by_parent.values():
+        # Stable deterministic ordering: descending raw cross-encoder logit, tie-broken by parent_index.
+        ordered_entries = sorted(
+            best_by_parent.values(),
+            key=lambda entry: (-entry[0], entry[2].parent_index),
+        )
+
+        reranked_pool: List[RerankRetrievalHit] = []
+        for r_rank, (best_score, scored_cnt, best_item, _) in enumerate(
+            ordered_entries, start=1
+        ):
             h1 = best_item.hit
-            reranked_hits.append(
+            reranked_pool.append(
                 RerankRetrievalHit(
                     chunk=best_item.parent_chunk,
                     score=best_score,
@@ -1004,32 +1042,88 @@ class RerankedChunkRetriever:
                     best_rerank_pair_token_count=int(best_item.pair_token_count),
                     scored_window_count=int(scored_cnt),
                     rerank_window_source=best_item.window_source,
+                    rerank_score=best_score,
+                    rerank_rank=r_rank,
+                    document_key=canonical_document_key(best_item.parent_chunk),
                 )
             )
+        return reranked_pool
 
-        # Stable deterministic ordering: descending raw cross-encoder logit, tie-broken by parent_index.
-        reranked_hits.sort(key=lambda hit: (-hit.score, hit.parent_index))
-        return reranked_hits[:k]
+    def retrieve_with_diagnostics(
+        self,
+        query: str,
+        top_k: int = 6,
+        *,
+        requested_doc_ids: Optional[Sequence[str]] = None,
+    ) -> List[RerankRetrievalHit]:
+        """
+        Execute Stage-1 H3 candidate pool generation, Stage-2 cross-encoder
+        reranking over all expanded candidate windows, and optional post-reranking
+        diversity/document selection, returning top-`top_k` unique parent chunks.
+        """
+        k = _validate_positive_int("top_k", top_k, minimum=1)
+        scored_pool = self.retrieve_scored_pool(query)
+        if not scored_pool:
+            self._last_scope_result = None
+            return []
+
+        if self.evidence_selector is None:
+            self._last_scope_result = None
+            return scored_pool[:k]
+
+        selected, scope = select_diverse_evidence(
+            query.strip(),
+            scored_pool,
+            top_k=k,
+            config=self.evidence_selector,
+            parent_vectors_by_id=self._parent_vectors_by_id,
+            scope_detector=self._scope_detector,
+            requested_doc_ids=requested_doc_ids,
+        )
+        self._last_scope_result = scope
+        return selected
 
     def retrieve(
         self,
         query: str,
         top_k: int = 6,
+        *,
+        requested_doc_ids: Optional[Sequence[str]] = None,
     ) -> List[Tuple[ParsedChunk, float]]:
         """
         Drop-in evaluator contract: delegates directly to `retrieve_with_diagnostics()`
-        so Stage-1 and Stage-2 neural inference run at most once per query and
-        standard/diagnostic outputs match by construction.
+        so Stage-1 and Stage-2 neural inference run at most once per query.
+        Returns raw cross-encoder logits as the float score so downstream
+        relevance diagnostics stay uncorrupted even when diversity selection reorders hits.
         """
-        diag_hits = self.retrieve_with_diagnostics(query, top_k=top_k)
-        return [(hit.chunk, hit.score) for hit in diag_hits]
+        diag_hits = self.retrieve_with_diagnostics(
+            query, top_k=top_k, requested_doc_ids=requested_doc_ids
+        )
+        return [
+            (
+                hit.chunk,
+                float(hit.rerank_score if hit.rerank_score is not None else hit.score),
+            )
+            for hit in diag_hits
+        ]
 
     def get_index_stats(self) -> Dict[str, Any]:
-        """Return Stage-1 H3 configuration, corpus counts, and cross-encoder metadata."""
+        """Return Stage-1 H3 configuration, corpus counts, and cross-encoder/selector metadata."""
         stage1_stats = (
             self.hybrid_retriever.get_index_stats()
             if hasattr(self.hybrid_retriever, "get_index_stats")
             else None
+        )
+        sel_cfg = (
+            {
+                "enabled": True,
+                "lambda_mmr": self.evidence_selector.lambda_mmr,
+                "page_penalty": self.evidence_selector.page_penalty,
+                "doc_coverage_bonus": self.evidence_selector.doc_coverage_bonus,
+                "enable_doc_scope_detection": self.evidence_selector.enable_doc_scope_detection,
+            }
+            if self.evidence_selector is not None
+            else {"enabled": False}
         )
         return {
             "retriever_class": "RerankedChunkRetriever",
@@ -1042,6 +1136,8 @@ class RerankedChunkRetriever:
             ),
             "min_passage_tokens": self.min_passage_tokens,
             "prebuilt_bge_parents_indexed": len(self._prebuilt_windows_by_parent_id),
+            "parent_similarity_vectors_count": len(self._parent_vectors_by_id),
+            "evidence_selector": sel_cfg,
             "exclude_references": self.exclude_references,
             "total_parsed_chunks": self.total_parsed_chunks,
             "indexed_parent_chunks": self.indexed_chunks,

@@ -450,6 +450,7 @@ def build_corpus_index(
     rerank_expected_model_sha256: Optional[str] = None,
     rerank_expected_tokenizer_sha256: Optional[str] = None,
     cross_encoder: Any = None,
+    evidence_selector_config: Any = None,
 ) -> Tuple[
     List[ParsedChunk],
     Dict[int, ChunkMeta],
@@ -576,11 +577,25 @@ def build_corpus_index(
             window_config=dense_window_config,
             embedding_cache=dense_cache,
         )
+        from utils.evidence_selector import canonical_document_key
+
+        doc_metadata_by_key: Dict[str, Dict[str, Optional[str]]] = {}
+        for chunk in all_chunks:
+            d_key = canonical_document_key(chunk)
+            meta = sidecar_by_id[id(chunk)]
+            if d_key not in doc_metadata_by_key:
+                doc_metadata_by_key[d_key] = {
+                    "doc_id": meta.document_id,
+                    "filename_stem": Path(verified_docs[meta.document_id]["resolved_path"]).stem,
+                }
+
         retriever = RerankedChunkRetriever(
             all_chunks,
             hybrid_retriever=stage1_hybrid,
             reranker=reranker_obj,
             batch_size=eff_rerank_bs,
+            evidence_selector=evidence_selector_config,
+            doc_metadata_by_key=doc_metadata_by_key,
         )
     else:
         retriever = HybridChunkRetriever(
@@ -1542,6 +1557,7 @@ def _compute_rerank_diagnostics(
     window_prep_latencies: List[float] = []
     ce_score_latencies: List[float] = []
     maxsim_rank_latencies: List[float] = []
+    selection_latencies: List[float] = []
 
     candidate_parents_per_q: List[int] = []
     scored_pairs_per_q: List[int] = []
@@ -1611,9 +1627,32 @@ def _compute_rerank_diagnostics(
                 "best_rerank_pair_token_count": dh.best_rerank_pair_token_count,
                 "scored_window_count": dh.scored_window_count,
                 "rerank_window_source": dh.rerank_window_source,
+                "rerank_score": float(dh.rerank_score) if dh.rerank_score is not None else float(dh.score),
+                "rerank_rank": dh.rerank_rank if dh.rerank_rank is not None else (r_idx + 1),
+                "selection_rank": dh.selection_rank,
+                "selection_score": dh.selection_score,
+                "norm_relevance": dh.norm_relevance,
+                "redundancy_penalty": dh.redundancy_penalty,
+                "page_penalty": dh.page_penalty,
+                "doc_coverage_bonus": dh.doc_coverage_bonus,
+                "document_key": dh.document_key,
+                "doc_scope_mode": dh.doc_scope_mode,
             }
             for r_idx, dh in enumerate(diag_max)
         ]
+        if getattr(retriever, "evidence_selector", None) is not None and hasattr(
+            retriever, "_scope_detector"
+        ):
+            scope_res = retriever._scope_detector.detect(q_text)
+            per_question_records[idx]["doc_scope"] = {
+                "mode": scope_res.mode,
+                "matched_doc_keys": list(scope_res.matched_doc_keys),
+                "coverage_target_keys": list(scope_res.coverage_target_keys),
+                "matched_aliases": {
+                    k: list(v) for k, v in scope_res.matched_aliases.items()
+                },
+                "source": scope_res.source,
+            }
 
         # Isolated sub-stage timings + window-level gold check
         t_s1 = time.perf_counter()
@@ -1686,6 +1725,53 @@ def _compute_rerank_diagnostics(
         ranked_p = sorted(pooled.values(), key=lambda tup: (-tup[0], tup[2].parent_index))
         _ = ranked_p[:max_k]
         maxsim_rank_latencies.append((time.perf_counter() - t_rk) * 1000.0)
+
+        if getattr(retriever, "evidence_selector", None) is not None and ranked_p:
+            from utils.evidence_selector import canonical_document_key, select_diverse_evidence
+            from utils.reranker import RerankRetrievalHit
+
+            pool_hits_diag = [
+                RerankRetrievalHit(
+                    chunk=ew.parent_chunk,
+                    score=float(sc),
+                    parent_index=int(ew.parent_index),
+                    stage1_rrf_rank=int(ew.stage1_rrf_rank),
+                    stage1_rrf_score=float(ew.hit.score),
+                    bm25_rank=ew.hit.bm25_rank,
+                    tfidf_rank=ew.hit.tfidf_rank,
+                    dense_rank=ew.hit.dense_rank,
+                    bm25_rrf=float(ew.hit.bm25_rrf),
+                    tfidf_rrf=float(ew.hit.tfidf_rrf),
+                    dense_rrf=float(ew.hit.dense_rrf),
+                    bm25_score=ew.hit.bm25_score,
+                    tfidf_score=ew.hit.tfidf_score,
+                    dense_score=ew.hit.dense_score,
+                    best_dense_window_id=ew.hit.best_window_id,
+                    best_dense_window_index=ew.hit.best_window_index,
+                    best_dense_window_text=ew.hit.best_window_text,
+                    best_dense_window_token_count=ew.hit.best_window_token_count,
+                    best_rerank_window_id=ew.window.window_id,
+                    best_rerank_window_index=int(ew.window.window_index),
+                    best_rerank_window_text=ew.window.text,
+                    best_rerank_pair_token_count=int(ew.pair_token_count),
+                    scored_window_count=int(cnt),
+                    rerank_window_source=ew.window_source,
+                    rerank_score=float(sc),
+                    rerank_rank=r_i,
+                    document_key=canonical_document_key(ew.parent_chunk),
+                )
+                for r_i, (sc, cnt, ew, _) in enumerate(ranked_p, start=1)
+            ]
+            t_sel = time.perf_counter()
+            _ = select_diverse_evidence(
+                cleaned_q,
+                pool_hits_diag,
+                top_k=max_k,
+                config=retriever.evidence_selector,
+                parent_vectors_by_id=getattr(retriever, "_parent_vectors_by_id", {}),
+                scope_detector=getattr(retriever, "_scope_detector", None),
+            )
+            selection_latencies.append((time.perf_counter() - t_sel) * 1000.0)
 
         n_cands = len(unique_candidates)
         n_pairs = len(exp_windows)
@@ -1827,9 +1913,69 @@ def _compute_rerank_diagnostics(
             "window_prep_ms": _latency_summary(window_prep_latencies),
             "ce_score_pairs_ms": _latency_summary(ce_score_latencies),
             "parent_maxsim_rank_ms": _latency_summary(maxsim_rank_latencies),
+            "evidence_selection_ms": (
+                _latency_summary(selection_latencies) if selection_latencies else None
+            ),
         },
     }
     return rerank_summary
+
+
+def _resolve_evidence_selector_config(
+    *,
+    retriever_type: str,
+    evidence_selector_config: Any = None,
+    mmr_lambda: Optional[float] = None,
+    page_redundancy_penalty: Optional[float] = None,
+    doc_coverage_bonus: Optional[float] = None,
+    disable_doc_scope: bool = False,
+) -> Any:
+    """Validates and builds optional post-reranking EvidenceSelectorConfig."""
+    has_scalar = (
+        mmr_lambda is not None
+        or page_redundancy_penalty is not None
+        or doc_coverage_bonus is not None
+        or bool(disable_doc_scope)
+    )
+    if retriever_type != "reranked":
+        if evidence_selector_config is not None or has_scalar:
+            raise ValueError(
+                "Evidence selector options (evidence_selector_config, mmr_lambda, "
+                "page_redundancy_penalty, doc_coverage_bonus, disable_doc_scope) "
+                "are only valid with retriever_type='reranked'."
+            )
+        return None
+    if evidence_selector_config is not None and has_scalar:
+        raise ValueError(
+            "Pass either evidence_selector_config or individual selector parameters "
+            "(mmr_lambda, page_redundancy_penalty, doc_coverage_bonus, disable_doc_scope), not both."
+        )
+    if evidence_selector_config is not None:
+        return evidence_selector_config
+    if not has_scalar:
+        return None
+
+    from utils.evidence_selector import (
+        DEFAULT_DOC_COVERAGE_BONUS,
+        DEFAULT_MMR_LAMBDA,
+        DEFAULT_PAGE_REDUNDANCY_PENALTY,
+        EvidenceSelectorConfig,
+    )
+
+    return EvidenceSelectorConfig(
+        lambda_mmr=DEFAULT_MMR_LAMBDA if mmr_lambda is None else float(mmr_lambda),
+        page_penalty=(
+            DEFAULT_PAGE_REDUNDANCY_PENALTY
+            if page_redundancy_penalty is None
+            else float(page_redundancy_penalty)
+        ),
+        doc_coverage_bonus=(
+            DEFAULT_DOC_COVERAGE_BONUS
+            if doc_coverage_bonus is None
+            else float(doc_coverage_bonus)
+        ),
+        enable_doc_scope_detection=not bool(disable_doc_scope),
+    )
 
 
 def run_retrieval_evaluation(
@@ -1861,6 +2007,11 @@ def run_retrieval_evaluation(
     rerank_expected_model_sha256: Optional[str] = None,
     rerank_expected_tokenizer_sha256: Optional[str] = None,
     cross_encoder: Any = None,
+    evidence_selector_config: Any = None,
+    mmr_lambda: Optional[float] = None,
+    page_redundancy_penalty: Optional[float] = None,
+    doc_coverage_bonus: Optional[float] = None,
+    disable_doc_scope: bool = False,
     parser_fn=None,
 ) -> Dict[str, Any]:
     """
@@ -1899,6 +2050,15 @@ def run_retrieval_evaluation(
             "Reranker options (rerank_model, rerank_batch_size, expected SHA-256 digests, cross_encoder) "
             "are only valid with retriever_type='reranked'."
         )
+
+    resolved_selector_cfg = _resolve_evidence_selector_config(
+        retriever_type=retriever_type,
+        evidence_selector_config=evidence_selector_config,
+        mmr_lambda=mmr_lambda,
+        page_redundancy_penalty=page_redundancy_penalty,
+        doc_coverage_bonus=doc_coverage_bonus,
+        disable_doc_scope=disable_doc_scope,
+    )
 
     dense_qi_override = _resolve_dense_query_instruction_flag(dense_query_instruction)
     hybrid_use_qi = hybrid_query_instruction == "enabled"
@@ -1963,6 +2123,7 @@ def run_retrieval_evaluation(
         rerank_expected_model_sha256=rerank_expected_model_sha256,
         rerank_expected_tokenizer_sha256=rerank_expected_tokenizer_sha256,
         cross_encoder=cross_encoder,
+        evidence_selector_config=resolved_selector_cfg,
     )
     mem_after_index = _read_process_memory_mb()
 
@@ -2406,6 +2567,11 @@ def run_retrieval_evaluation(
             "min_passage_tokens": (rstats or {}).get("min_passage_tokens"),
             "reranker_metadata": rmeta,
             "rerank_stats": rstats,
+            "evidence_selector": (
+                (rstats or {}).get("evidence_selector")
+                if resolved_selector_cfg is not None
+                else None
+            ),
             "min_score": None,
             "top_k_values": list(k_values),
             "anchor_match_mode": anchor_match_mode,
@@ -2546,6 +2712,451 @@ def run_retrieval_evaluation(
 # ---------------------------------------------------------------------------
 
 
+def evaluate_shared_rerank_pool(
+    *,
+    configs: Sequence[Tuple[str, Any]],
+    split: str = "dev",
+    dataset_path: Optional[Path] = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    top_k_values: Sequence[int] = (6, 10),
+    anchor_match_mode: str = "all",
+    max_chunk_chars: int = 1800,
+    overlap_chars: int = 150,
+    exclude_references: bool = True,
+    bm25_weight: float = 1.0,
+    tfidf_weight: float = 1.0,
+    dense_weight: float = 3.0,
+    rrf_constant: float = 60.0,
+    candidate_depth: int = 30,
+    hybrid_query_instruction: str = "enabled",
+    dense_embedder: Any = None,
+    dense_window_config: Any = None,
+    dense_cache: Any = None,
+    hybrid_lexical_retriever: Any = None,
+    hybrid_dense_retriever: Any = None,
+    rerank_model: Optional[str] = None,
+    rerank_batch_size: Optional[int] = None,
+    rerank_expected_model_sha256: Optional[str] = None,
+    rerank_expected_tokenizer_sha256: Optional[str] = None,
+    cross_encoder: Any = None,
+    parser_fn=None,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Executes ONE fresh Stage-1 H3 + Stage-2 cross-encoder scoring pass per query
+    using `RerankedChunkRetriever.retrieve_scored_pool()`, then applies each named
+    `(label, Optional[EvidenceSelectorConfig])` configuration over that identical
+    scored parent pool without repeating MiniLM ONNX inference.
+
+    Returns a mapping `label -> full evaluation report` compatible with
+    `save_report_json()` and `format_console_report()`.
+    """
+    if not configs:
+        raise ValueError("configs must be non-empty.")
+    if hybrid_query_instruction not in ("enabled", "disabled"):
+        raise ValueError(
+            f"Invalid hybrid_query_instruction {hybrid_query_instruction!r}; "
+            f"expected 'enabled' or 'disabled'."
+        )
+    hybrid_use_qi = hybrid_query_instruction == "enabled"
+    k_values = tuple(sorted({int(k) for k in top_k_values}))
+    if not k_values or any(k <= 0 for k in k_values):
+        raise ValueError(f"top_k values must be positive integers; got {top_k_values}")
+
+    from utils.evidence_selector import select_diverse_evidence
+    from utils.hybrid_retriever import (
+        _validate_positive_int,
+        _validate_rrf_constant,
+        _validate_weight,
+    )
+
+    bw = _validate_weight("bm25_weight", bm25_weight)
+    tw = _validate_weight("tfidf_weight", tfidf_weight)
+    dw = _validate_weight("dense_weight", dense_weight)
+    if (bw + tw + dw) <= 0.0:
+        raise ValueError("At least one hybrid weight must be > 0.0.")
+    _ = _validate_rrf_constant(rrf_constant)
+    cd = _validate_positive_int("candidate_depth", candidate_depth)
+    if max(k_values) > cd:
+        raise ValueError(
+            f"max top_k ({max(k_values)}) cannot exceed candidate_depth ({cd})."
+        )
+    if rerank_batch_size is not None:
+        if (
+            isinstance(rerank_batch_size, bool)
+            or not isinstance(rerank_batch_size, int)
+            or rerank_batch_size < 1
+        ):
+            raise ValueError(
+                f"rerank_batch_size must be a positive integer, got {rerank_batch_size!r}."
+            )
+
+    ds_path = dataset_path or DEFAULT_DATASET_PATHS.get(split)
+    if ds_path is None:
+        raise ValueError(f"Unsupported split '{split}' without --dataset path")
+
+    _, verified_docs, verify_ms = verify_and_load_corpus_manifest(manifest_path, split)
+    dataset, dataset_sha = load_and_validate_dataset(ds_path, split, verified_docs)
+    questions = dataset["questions"]
+
+    mem_before_index = _read_process_memory_mb()
+    _, sidecar_by_id, retriever, corpus_info = build_corpus_index(
+        verified_docs,
+        max_chunk_chars=max_chunk_chars,
+        overlap_chars=overlap_chars,
+        parser_fn=parser_fn,
+        exclude_references=exclude_references,
+        retriever_type="reranked",
+        dense_embedder=dense_embedder,
+        dense_window_config=dense_window_config,
+        dense_cache=dense_cache,
+        bm25_weight=bm25_weight,
+        tfidf_weight=tfidf_weight,
+        dense_weight=dense_weight,
+        rrf_constant=rrf_constant,
+        candidate_depth=candidate_depth,
+        hybrid_use_query_instruction=hybrid_use_qi,
+        hybrid_lexical_retriever=hybrid_lexical_retriever,
+        hybrid_dense_retriever=hybrid_dense_retriever,
+        rerank_model=rerank_model,
+        rerank_batch_size=rerank_batch_size,
+        rerank_expected_model_sha256=rerank_expected_model_sha256,
+        rerank_expected_tokenizer_sha256=rerank_expected_tokenizer_sha256,
+        cross_encoder=cross_encoder,
+        evidence_selector_config=None,
+    )
+    mem_after_index = _read_process_memory_mb()
+
+    parser_ceiling = compute_parser_evidence_ceiling(questions, sidecar_by_id)
+    filtered_sidecar = {
+        id(chunk): sidecar_by_id[id(chunk)]
+        for chunk in retriever.chunks
+        if id(chunk) in sidecar_by_id
+    }
+    filtered_ceiling = compute_parser_evidence_ceiling(questions, filtered_sidecar)
+    parser_missing_ids = {
+        ev["evidence_id"]
+        for q_entry in parser_ceiling["missing_by_question"]
+        for ev in q_entry["missing_evidence"]
+    }
+    removed_by_filter_evidence = [
+        {"question_id": q_entry["question_id"], **ev}
+        for q_entry in filtered_ceiling["missing_by_question"]
+        for ev in q_entry["missing_evidence"]
+        if ev["evidence_id"] not in parser_missing_ids
+    ]
+
+    # Single shared Stage-1 + Stage-2 CE pass over all questions
+    scored_pool_by_qid: Dict[str, List[Any]] = {}
+    pool_latency_by_qid: Dict[str, float] = {}
+    for q in questions:
+        qid = q["question_id"]
+        t0 = time.perf_counter()
+        scored_pool_by_qid[qid] = retriever.retrieve_scored_pool(q["question"])
+        pool_latency_by_qid[qid] = (time.perf_counter() - t0) * 1000.0
+    mem_after_pool = _read_process_memory_mb()
+
+    git_meta = _collect_git_metadata()
+    runtime_meta = _collect_runtime_metadata()
+    corpus_hashes_block = {
+        doc_id: {
+            "path": info["path"],
+            "sha256": info["verified_sha256"],
+            "pages": info["verified_pages"],
+            "verified": info["verified"],
+            "chunks": corpus_info["chunks_per_doc"][doc_id],
+            "indexed_chunks": corpus_info["indexed_chunks_per_doc"][doc_id],
+            "excluded_references_chunks": corpus_info["excluded_chunks_per_doc"][doc_id],
+        }
+        for doc_id, info in verified_docs.items()
+    }
+
+    rstats_base = retriever.get_index_stats()
+    hstats_base = rstats_base.get("stage1_hybrid_stats") or {}
+    rmeta_base = rstats_base.get("reranker_metadata") or {}
+    has_6_and_10 = (6 in k_values) and (10 in k_values)
+
+    reports_by_label: Dict[str, Dict[str, Any]] = {}
+    for label, sel_cfg in configs:
+        latencies_by_k: Dict[int, List[float]] = {k: [] for k in k_values}
+        selector_overhead_by_k: Dict[int, List[float]] = {k: [] for k in k_values}
+        raw_hits_by_qid: Dict[str, Dict[int, List[Tuple[ParsedChunk, float]]]] = {}
+        selected_hits_by_qid: Dict[str, List[Any]] = {}
+        scope_by_qid: Dict[str, Any] = {}
+
+        max_k = max(k_values)
+        for q in questions:
+            qid = q["question_id"]
+            pool = scored_pool_by_qid[qid]
+            pool_ms = pool_latency_by_qid[qid]
+            raw_hits_by_qid[qid] = {}
+
+            for k in k_values:
+                t_sel0 = time.perf_counter()
+                if sel_cfg is None or not pool:
+                    chosen_k = list(pool[:k])
+                    if sel_cfg is not None and not pool:
+                        scope_by_qid[qid] = None
+                else:
+                    chosen_k, scope_res = select_diverse_evidence(
+                        q["question"],
+                        pool,
+                        top_k=k,
+                        config=sel_cfg,
+                        parent_vectors_by_id=retriever._parent_vectors_by_id,
+                        scope_detector=retriever._scope_detector,
+                    )
+                    if k == max_k:
+                        scope_by_qid[qid] = scope_res
+                sel_ms = (time.perf_counter() - t_sel0) * 1000.0
+                selector_overhead_by_k[k].append(sel_ms)
+                latencies_by_k[k].append(pool_ms + sel_ms)
+                raw_hits_by_qid[qid][k] = [
+                    (
+                        h.chunk,
+                        float(h.rerank_score if h.rerank_score is not None else h.score),
+                    )
+                    for h in chosen_k
+                ]
+                if k == max_k:
+                    selected_hits_by_qid[qid] = chosen_k
+
+        t_eval_start = time.perf_counter()
+        per_question_records: List[Dict[str, Any]] = []
+        prefix_mismatches: List[Dict[str, Any]] = []
+        for idx, q in enumerate(questions):
+            qid = q["question_id"]
+            rec = evaluate_hits_for_question(
+                q,
+                raw_hits_by_qid[qid],
+                sidecar_by_id,
+                anchor_match_mode=anchor_match_mode,
+                k_values=k_values,
+            )
+            for k in k_values:
+                rec["by_k"][k]["query_latency_ms"] = latencies_by_k[k][idx]
+                rec["by_k"][k]["selector_overhead_ms"] = selector_overhead_by_k[k][idx]
+
+            if has_6_and_10:
+                chk = check_topk_prefix_consistency(
+                    raw_hits_by_qid[qid][6], raw_hits_by_qid[qid][10], small_k=6
+                )
+                rec["top6_equals_top10_prefix"] = chk["consistent"]
+                if not chk["consistent"]:
+                    prefix_mismatches.append({"question_id": qid, "reason": chk["reason"]})
+
+            diag_max = selected_hits_by_qid.get(qid, [])
+            rec["rerank_diagnostics"] = [
+                {
+                    "rank": r_idx + 1,
+                    "document_id": sidecar_by_id[id(dh.chunk)].document_id,
+                    "pdf_page": int(dh.chunk.page_number),
+                    "chunk_id": dh.chunk.chunk_id,
+                    "score": float(
+                        dh.rerank_score if dh.rerank_score is not None else dh.score
+                    ),
+                    "rerank_score": float(
+                        dh.rerank_score if dh.rerank_score is not None else dh.score
+                    ),
+                    "rerank_rank": dh.rerank_rank if dh.rerank_rank is not None else (r_idx + 1),
+                    "selection_rank": dh.selection_rank,
+                    "selection_score": dh.selection_score,
+                    "norm_relevance": dh.norm_relevance,
+                    "redundancy_penalty": dh.redundancy_penalty,
+                    "page_penalty": dh.page_penalty,
+                    "doc_coverage_bonus": dh.doc_coverage_bonus,
+                    "document_key": dh.document_key,
+                    "doc_scope_mode": dh.doc_scope_mode,
+                    "stage1_rrf_rank": dh.stage1_rrf_rank,
+                    "stage1_rrf_score": float(dh.stage1_rrf_score),
+                    "bm25_rank": dh.bm25_rank,
+                    "tfidf_rank": dh.tfidf_rank,
+                    "dense_rank": dh.dense_rank,
+                    "bm25_rrf": float(dh.bm25_rrf),
+                    "tfidf_rrf": float(dh.tfidf_rrf),
+                    "dense_rrf": float(dh.dense_rrf),
+                    "bm25_score": dh.bm25_score,
+                    "tfidf_score": dh.tfidf_score,
+                    "dense_score": dh.dense_score,
+                    "best_dense_window_id": dh.best_dense_window_id,
+                    "best_rerank_window_id": dh.best_rerank_window_id,
+                    "best_rerank_window_index": dh.best_rerank_window_index,
+                    "best_rerank_pair_token_count": dh.best_rerank_pair_token_count,
+                    "scored_window_count": dh.scored_window_count,
+                    "rerank_window_source": dh.rerank_window_source,
+                }
+                for r_idx, dh in enumerate(diag_max)
+            ]
+            if sel_cfg is not None:
+                sc_res = scope_by_qid.get(qid)
+                if sc_res is None:
+                    sc_res = retriever._scope_detector.detect(q["question"])
+                rec["doc_scope"] = {
+                    "mode": sc_res.mode,
+                    "matched_doc_keys": list(sc_res.matched_doc_keys),
+                    "coverage_target_keys": list(sc_res.coverage_target_keys),
+                    "matched_aliases": {
+                        k_doc: list(v_al) for k_doc, v_al in sc_res.matched_aliases.items()
+                    },
+                    "source": sc_res.source,
+                }
+            per_question_records.append(rec)
+
+        eval_matching_ms = (time.perf_counter() - t_eval_start) * 1000.0
+        candidate_pool_diag = _compute_hybrid_candidate_pool_diagnostics(
+            questions,
+            retriever.hybrid_retriever,
+            sidecar_by_id,
+            raw_hits_by_qid,
+            anchor_match_mode=anchor_match_mode,
+            eff_use_query_instruction=hybrid_use_qi,
+            k_values=k_values,
+        )
+
+        aggregate_by_k: Dict[str, Any] = {}
+        for k in k_values:
+            ans_block = _aggregate_answerable_block(per_question_records, k)
+            gate_contam = _aggregate_gate_and_contamination(per_question_records, k)
+            by_cat: Dict[str, Any] = {}
+            for cat in sorted({q["category"] for q in questions}):
+                cat_recs = [r for r in per_question_records if r["category"] == cat]
+                if cat == "unanswerable":
+                    empty_n = sum(1 for r in cat_recs if r["by_k"][k]["empty_hits"])
+                    by_cat[cat] = {
+                        "question_count": len(cat_recs),
+                        "empty_hit_count": empty_n,
+                        "empty_hit_rate": empty_n / len(cat_recs) if cat_recs else 0.0,
+                    }
+                else:
+                    by_cat[cat] = _aggregate_answerable_block(cat_recs, k)
+            aggregate_by_k[f"@{k}"] = {**ans_block, **gate_contam, "by_category": by_cat}
+
+        first_k = k_values[0]
+        first_query_cold_ms = (
+            latencies_by_k[first_k][0] if latencies_by_k[first_k] else None
+        )
+        warm_latencies_by_k: Dict[str, Any] = {}
+        for k in k_values:
+            lats = latencies_by_k[k]
+            warm_slice = lats[1:] if (k == first_k and len(lats) > 1) else list(lats)
+            warm_latencies_by_k[f"@{k}"] = _latency_summary(warm_slice)
+
+        sel_cfg_dict = (
+            {
+                "enabled": True,
+                "lambda_mmr": float(sel_cfg.lambda_mmr),
+                "page_penalty": float(sel_cfg.page_penalty),
+                "doc_coverage_bonus": float(sel_cfg.doc_coverage_bonus),
+                "enable_doc_scope_detection": bool(sel_cfg.enable_doc_scope_detection),
+            }
+            if sel_cfg is not None
+            else None
+        )
+        rstats_cfg = dict(rstats_base)
+        rstats_cfg["evidence_selector"] = sel_cfg_dict
+
+        dstats = hstats_base.get("dense_stats") or {}
+        retrieval_config = {
+            "retriever_type": "reranked",
+            "retriever_class": "RerankedChunkRetriever",
+            "parser_function": "parse_pdf_to_chunks",
+            "max_chunk_chars": max_chunk_chars,
+            "overlap_chars": overlap_chars,
+            "exclude_references": corpus_info["exclude_references"],
+            "total_parsed_chunks": corpus_info["total_parsed_chunks"],
+            "indexed_chunks": corpus_info["indexed_chunks"],
+            "excluded_references_chunks": corpus_info["excluded_references_chunks"],
+            "stage1_fusion_method": hstats_base.get("fusion_method", "weighted_rrf"),
+            "weights": hstats_base.get(
+                "weights",
+                {
+                    "bm25_weight": float(bm25_weight),
+                    "tfidf_weight": float(tfidf_weight),
+                    "dense_weight": float(dense_weight),
+                },
+            ),
+            "signal_mass_share": hstats_base.get("signal_mass_share"),
+            "rrf_constant": hstats_base.get("rrf_constant", float(rrf_constant)),
+            "candidate_depth": hstats_base.get("candidate_depth", int(candidate_depth)),
+            "hybrid_query_instruction_mode": hybrid_query_instruction,
+            "use_query_instruction_effective": hybrid_use_qi,
+            "cross_encoder_uses_query_instruction": False,
+            "batch_size": rstats_base.get("batch_size"),
+            "min_passage_tokens": rstats_base.get("min_passage_tokens"),
+            "reranker_metadata": rmeta_base,
+            "rerank_stats": rstats_cfg,
+            "evidence_selector": sel_cfg_dict,
+            "min_score": None,
+            "top_k_values": list(k_values),
+            "anchor_match_mode": anchor_match_mode,
+            "shared_scored_pool_ablation": True,
+            "ablation_label": label,
+        }
+
+        timing_block = {
+            "corpus_verify_ms": verify_ms,
+            "pdf_parse_total_ms": corpus_info["pdf_parse_total_ms"],
+            "pdf_parse_per_doc_ms": corpus_info["pdf_parse_per_doc_ms"],
+            "index_build_ms": corpus_info["index_build_ms"],
+            "evaluation_matching_ms": eval_matching_ms,
+            "first_query_cold_ms": first_query_cold_ms,
+            "query_latency_ms": {
+                f"@{k}": _latency_summary(latencies_by_k[k]) for k in k_values
+            },
+            "warm_query_latency_ms": warm_latencies_by_k,
+            "selector_overhead_ms": {
+                f"@{k}": _latency_summary(selector_overhead_by_k[k]) for k in k_values
+            },
+            "ungated_diagnostics_ms": None,
+            "lexical_index_build_ms": hstats_base.get("lexical_index_build_ms"),
+            "dense_index_build_ms": hstats_base.get("dense_index_build_ms"),
+            "window_generation_ms": dstats.get("window_generation_ms"),
+            "cache_lookup_ms": dstats.get("cache_lookup_ms"),
+            "memory_mb": {
+                "before_index_build": mem_before_index,
+                "after_index_build": mem_after_index,
+                "after_shared_pool_eval": mem_after_pool,
+            },
+            "timing_methodology": (
+                "Shared Stage-1+Stage-2 pool latency timed once across all questions using "
+                "retrieve_scored_pool(), summed with isolated select_diverse_evidence() "
+                "selector overhead per configuration."
+            ),
+        }
+
+        reports_by_label[label] = {
+            "schema_version": "1.2",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "git": git_meta,
+            "runtime_env": runtime_meta,
+            "dataset": {
+                "path": str(ds_path),
+                "dataset_version": dataset["dataset_version"],
+                "split": dataset["split"],
+                "sha256": dataset_sha,
+                "question_count": len(questions),
+            },
+            "corpus_hashes": corpus_hashes_block,
+            "retrieval_config": retrieval_config,
+            "parser_evidence_ceiling": parser_ceiling,
+            "filtered_corpus_evidence_ceiling": filtered_ceiling,
+            "removed_by_filter_evidence": removed_by_filter_evidence,
+            "candidate_pool_diagnostics": candidate_pool_diag,
+            "timing_ms": timing_block,
+            "invariants": {
+                "checked_top6_vs_top10_prefix": has_6_and_10,
+                "top6_equals_top10_prefix_all": (
+                    len(prefix_mismatches) == 0 if has_6_and_10 else None
+                ),
+                "mismatched_queries": prefix_mismatches,
+            },
+            "aggregate_metrics": aggregate_by_k,
+            "ungated_diagnostics": None,
+            "per_question": per_question_records,
+        }
+
+    return reports_by_label
+
+
 def _default_external_artifact_dir() -> Path:
     cache_dir = Path.home() / ".cache" / "papertrail-ai" / "eval_runs"
     try:
@@ -2598,6 +3209,13 @@ def save_report_json(
             if rtype == "reranked":
                 bs_val = rcfg.get("batch_size") or 8
                 mode_slug = f"reranked_b{bw_s}_t{tw_s}_d{dw_s}_bs{bs_val}"
+                esel = rcfg.get("evidence_selector")
+                if isinstance(esel, dict) and esel.get("enabled", True):
+                    lam_s = _num_slug(esel.get("lambda_mmr", 0.75))
+                    pp_s = _num_slug(esel.get("page_penalty", 0.15))
+                    dc_s = _num_slug(esel.get("doc_coverage_bonus", 0.25))
+                    ds_suffix = "" if esel.get("enable_doc_scope_detection", True) else "_nods"
+                    mode_slug += f"_mmr{lam_s}_pp{pp_s}_dc{dc_s}{ds_suffix}"
             else:
                 mode_slug = f"hybrid_b{bw_s}_t{tw_s}_d{dw_s}"
         else:
@@ -2690,6 +3308,14 @@ def format_console_report(report: Dict[str, Any]) -> str:
             f"Cross-encoder: model={rm.get('model_name')} (initialized={rm.get('model_initialized')}), "
             f"batch_size={rs.get('batch_size')}, bge_cache_hits={cs.get('hits')}/{ds_info.get('total_windows')}"
         )
+        esel = rcfg.get("evidence_selector")
+        if isinstance(esel, dict) and esel.get("enabled", True):
+            lines.append(
+                f"Evidence selector: lambda_mmr={esel.get('lambda_mmr')}, "
+                f"page_penalty={esel.get('page_penalty')}, "
+                f"doc_bonus={esel.get('doc_coverage_bonus')}, "
+                f"doc_scope={esel.get('enable_doc_scope_detection')}"
+            )
 
     ceil = report["parser_evidence_ceiling"]
     lines.append("\n--- Parser Evidence Coverage Ceiling (Pre-Ranking) ---")
@@ -2877,6 +3503,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional expected SHA-256 hex digest for cross-encoder tokenizer.json (--retriever reranked only)",
     )
     parser.add_argument(
+        "--mmr-lambda",
+        type=float,
+        default=None,
+        help="Post-reranking MMR trade-off lambda in [0, 1] (--retriever reranked only)",
+    )
+    parser.add_argument(
+        "--page-redundancy-penalty",
+        type=float,
+        default=None,
+        help="Post-reranking soft page redundancy penalty >= 0 (--retriever reranked only)",
+    )
+    parser.add_argument(
+        "--doc-coverage-bonus",
+        type=float,
+        default=None,
+        help="Post-reranking soft document coverage bonus >= 0 (--retriever reranked only)",
+    )
+    parser.add_argument(
+        "--disable-doc-scope",
+        action="store_true",
+        help="Disable query-aware document scope detection when evidence selector is active (--retriever reranked only)",
+    )
+    parser.add_argument(
         "--no-exclude-references",
         dest="exclude_references",
         action="store_false",
@@ -2947,6 +3596,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "can only be used with --retriever reranked"
         )
 
+    selector_flags_set = (
+        args.mmr_lambda is not None
+        or args.page_redundancy_penalty is not None
+        or args.doc_coverage_bonus is not None
+        or bool(args.disable_doc_scope)
+    )
+    if args.retriever != "reranked" and selector_flags_set:
+        parser.error(
+            "Evidence selector options (--mmr-lambda, --page-redundancy-penalty, "
+            "--doc-coverage-bonus, --disable-doc-scope) can only be used with --retriever reranked"
+        )
+
     default_dw = 3.0 if args.retriever == "reranked" else 1.0
     report = run_retrieval_evaluation(
         split=args.split,
@@ -2971,6 +3632,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rerank_batch_size=args.rerank_batch_size,
         rerank_expected_model_sha256=args.rerank_expected_model_sha256,
         rerank_expected_tokenizer_sha256=args.rerank_expected_tokenizer_sha256,
+        mmr_lambda=args.mmr_lambda,
+        page_redundancy_penalty=args.page_redundancy_penalty,
+        doc_coverage_bonus=args.doc_coverage_bonus,
+        disable_doc_scope=bool(args.disable_doc_scope),
         include_ungated_diagnostics=args.include_ungated_diagnostics,
     )
     print(format_console_report(report))
