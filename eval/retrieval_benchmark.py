@@ -451,6 +451,7 @@ def build_corpus_index(
     rerank_expected_tokenizer_sha256: Optional[str] = None,
     cross_encoder: Any = None,
     evidence_selector_config: Any = None,
+    relevance_gate_config: Any = None,
 ) -> Tuple[
     List[ParsedChunk],
     Dict[int, ChunkMeta],
@@ -596,6 +597,7 @@ def build_corpus_index(
             batch_size=eff_rerank_bs,
             evidence_selector=evidence_selector_config,
             doc_metadata_by_key=doc_metadata_by_key,
+            relevance_gate=relevance_gate_config,
         )
     else:
         retriever = HybridChunkRetriever(
@@ -1096,6 +1098,94 @@ def _aggregate_answerable_block(
     }
 
 
+def compute_gate_confusion_matrix(
+    q_records: Sequence[Dict[str, Any]], k: int
+) -> Dict[str, Any]:
+    """
+    Computes binary abstention / rejection confusion-matrix metrics treating
+    unanswerable queries as the positive class and empty retrieved results
+    (`returned_count == 0`) as a gate rejection.
+
+    Handles undefined precision, recall, and F1 explicitly as `None` without
+    division by zero.
+    """
+    ans = [r for r in q_records if r["answerable"]]
+    unans = [r for r in q_records if not r["answerable"]]
+    near_miss = [
+        r for r in unans if r.get("unanswerable_type") == "on_topic_near_miss"
+    ]
+    off_topic = [r for r in unans if r.get("unanswerable_type") == "off_topic"]
+
+    tp = sum(1 for r in unans if r["by_k"][k]["empty_hits"])
+    fn = len(unans) - tp
+    fp = sum(1 for r in ans if r["by_k"][k]["empty_hits"])
+    tn = len(ans) - fp
+
+    total = len(q_records)
+    undefined_notes: List[str] = []
+
+    if (tp + fp) > 0:
+        precision: Optional[float] = float(tp / (tp + fp))
+    else:
+        precision = None
+        undefined_notes.append("abstention_precision undefined (tp + fp == 0)")
+
+    if (tp + fn) > 0:
+        recall: Optional[float] = float(tp / (tp + fn))
+    else:
+        recall = None
+        undefined_notes.append("abstention_recall undefined (tp + fn == 0)")
+
+    f1_denom = (2 * tp) + fp + fn
+    if f1_denom > 0:
+        f1: Optional[float] = float((2 * tp) / f1_denom)
+    else:
+        f1 = None
+        undefined_notes.append("abstention_f1 undefined (2 * tp + fp + fn == 0)")
+
+    nm_rej = sum(1 for r in near_miss if r["by_k"][k]["empty_hits"])
+    ot_rej = sum(1 for r in off_topic if r["by_k"][k]["empty_hits"])
+
+    return {
+        "positive_class": "unanswerable_rejected",
+        "tp_unanswerable_rejected": tp,
+        "fp_answerable_rejected": fp,
+        "tn_answerable_retained": tn,
+        "fn_unanswerable_retained": fn,
+        "total_queries": total,
+        "answerable_total": len(ans),
+        "unanswerable_total": len(unans),
+        "abstention_precision": precision,
+        "abstention_recall": recall,
+        "abstention_f1": f1,
+        "answerable_retention_rate": float(tn / len(ans)) if ans else None,
+        "answerable_false_rejection_rate": float(fp / len(ans)) if ans else None,
+        "overall_rejection_rate": float((tp + fp) / total) if total else None,
+        "undefined_metrics": undefined_notes,
+        "cohorts": {
+            "answerable": {
+                "total": len(ans),
+                "retained": tn,
+                "rejected": fp,
+                "retention_rate": float(tn / len(ans)) if ans else None,
+                "false_rejection_rate": float(fp / len(ans)) if ans else None,
+            },
+            "on_topic_near_miss": {
+                "total": len(near_miss),
+                "rejected": nm_rej,
+                "retained": len(near_miss) - nm_rej,
+                "rejection_rate": float(nm_rej / len(near_miss)) if near_miss else None,
+            },
+            "off_topic": {
+                "total": len(off_topic),
+                "rejected": ot_rej,
+                "retained": len(off_topic) - ot_rej,
+                "rejection_rate": float(ot_rej / len(off_topic)) if off_topic else None,
+            },
+        },
+    }
+
+
 def _aggregate_gate_and_contamination(
     q_records: Sequence[Dict[str, Any]], k: int
 ) -> Dict[str, Any]:
@@ -1171,7 +1261,11 @@ def _aggregate_gate_and_contamination(
         ),
     }
 
-    return {"retrieval_gate_by_cohort": gate_stats, "contamination": contamination}
+    return {
+        "retrieval_gate_by_cohort": gate_stats,
+        "gate_confusion_matrix": compute_gate_confusion_matrix(q_records, k),
+        "contamination": contamination,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1557,6 +1651,7 @@ def _compute_rerank_diagnostics(
     window_prep_latencies: List[float] = []
     ce_score_latencies: List[float] = []
     maxsim_rank_latencies: List[float] = []
+    gate_latencies: List[float] = []
     selection_latencies: List[float] = []
 
     candidate_parents_per_q: List[int] = []
@@ -1591,7 +1686,16 @@ def _compute_rerank_diagnostics(
         q_text = q["question"]
         cleaned_q = q_text.strip()
 
-        diag_max = retriever.retrieve_with_diagnostics(q_text, top_k=max_k)
+        gated_max = (
+            retriever.retrieve_with_gate(q_text, top_k=max_k)
+            if hasattr(retriever, "retrieve_with_gate")
+            else None
+        )
+        diag_max = (
+            gated_max.hits
+            if gated_max is not None
+            else retriever.retrieve_with_diagnostics(q_text, top_k=max_k)
+        )
         for k_val in k_values:
             diag_k = diag_max[:k_val]
             primary_k = raw_hits_by_qid[qid][k_val]
@@ -1601,6 +1705,30 @@ def _compute_rerank_diagnostics(
                 for dh, ph in zip(diag_k, primary_k)
             ):
                 parity_mismatches.append(f"{qid}@{k_val}")
+
+        if gated_max is not None:
+            gd = gated_max.gate_decision
+            per_question_records[idx]["relevance_gate"] = {
+                "enabled": bool(gd.enabled),
+                "passed": bool(gd.passed),
+                "decision": gd.decision,
+                "reason": gd.reason,
+                "max_raw_logit": gd.max_raw_logit,
+                "min_raw_logit": gd.min_raw_logit,
+                "applied_threshold": gd.applied_threshold,
+                "candidate_count": int(gd.candidate_count),
+                "pre_gate_max_raw_logit": gd.max_raw_logit,
+                "post_gate_returned_hits": {
+                    f"@{k_v}": len(raw_hits_by_qid[qid][k_v]) for k_v in k_values
+                },
+            }
+            from utils.relevance_gate import evaluate_relevance_gate
+
+            t_g = time.perf_counter()
+            _ = evaluate_relevance_gate(
+                gated_max.raw_scored_pool, getattr(retriever, "relevance_gate", None)
+            )
+            gate_latencies.append((time.perf_counter() - t_g) * 1000.0)
 
         diag_hits_by_id = {id(dh.chunk): dh for dh in diag_max}
         per_question_records[idx]["rerank_diagnostics"] = [
@@ -1726,7 +1854,11 @@ def _compute_rerank_diagnostics(
         _ = ranked_p[:max_k]
         maxsim_rank_latencies.append((time.perf_counter() - t_rk) * 1000.0)
 
-        if getattr(retriever, "evidence_selector", None) is not None and ranked_p:
+        if (
+            getattr(retriever, "evidence_selector", None) is not None
+            and ranked_p
+            and (gated_max is None or gated_max.gate_decision.passed)
+        ):
             from utils.evidence_selector import canonical_document_key, select_diverse_evidence
             from utils.reranker import RerankRetrievalHit
 
@@ -1913,6 +2045,9 @@ def _compute_rerank_diagnostics(
             "window_prep_ms": _latency_summary(window_prep_latencies),
             "ce_score_pairs_ms": _latency_summary(ce_score_latencies),
             "parent_maxsim_rank_ms": _latency_summary(maxsim_rank_latencies),
+            "relevance_gate_ms": (
+                _latency_summary(gate_latencies) if gate_latencies else None
+            ),
             "evidence_selection_ms": (
                 _latency_summary(selection_latencies) if selection_latencies else None
             ),
@@ -1978,6 +2113,39 @@ def _resolve_evidence_selector_config(
     )
 
 
+def _resolve_relevance_gate_config(
+    *,
+    retriever_type: str,
+    relevance_gate_config: Any = None,
+    relevance_threshold: Optional[float] = None,
+) -> Any:
+    """Validates and builds optional retrieval-level RelevanceGateConfig."""
+    has_scalar = relevance_threshold is not None
+    if retriever_type != "reranked":
+        if relevance_gate_config is not None or has_scalar:
+            raise ValueError(
+                "Relevance gate options (relevance_gate_config, relevance_threshold) "
+                "are only valid with retriever_type='reranked'."
+            )
+        return None
+    if relevance_gate_config is not None and has_scalar:
+        raise ValueError(
+            "Pass either relevance_gate_config or relevance_threshold, not both."
+        )
+    from utils.relevance_gate import RelevanceGateConfig
+
+    if relevance_gate_config is not None:
+        if not isinstance(relevance_gate_config, RelevanceGateConfig):
+            raise ValueError(
+                "relevance_gate_config must be RelevanceGateConfig or None, got "
+                f"{type(relevance_gate_config).__name__}."
+            )
+        return relevance_gate_config
+    if not has_scalar:
+        return None
+    return RelevanceGateConfig(enabled=True, threshold=relevance_threshold)
+
+
 def run_retrieval_evaluation(
     *,
     split: str = "dev",
@@ -2012,6 +2180,8 @@ def run_retrieval_evaluation(
     page_redundancy_penalty: Optional[float] = None,
     doc_coverage_bonus: Optional[float] = None,
     disable_doc_scope: bool = False,
+    relevance_gate_config: Any = None,
+    relevance_threshold: Optional[float] = None,
     parser_fn=None,
 ) -> Dict[str, Any]:
     """
@@ -2058,6 +2228,11 @@ def run_retrieval_evaluation(
         page_redundancy_penalty=page_redundancy_penalty,
         doc_coverage_bonus=doc_coverage_bonus,
         disable_doc_scope=disable_doc_scope,
+    )
+    resolved_gate_cfg = _resolve_relevance_gate_config(
+        retriever_type=retriever_type,
+        relevance_gate_config=relevance_gate_config,
+        relevance_threshold=relevance_threshold,
     )
 
     dense_qi_override = _resolve_dense_query_instruction_flag(dense_query_instruction)
@@ -2124,6 +2299,7 @@ def run_retrieval_evaluation(
         rerank_expected_tokenizer_sha256=rerank_expected_tokenizer_sha256,
         cross_encoder=cross_encoder,
         evidence_selector_config=resolved_selector_cfg,
+        relevance_gate_config=resolved_gate_cfg,
     )
     mem_after_index = _read_process_memory_mb()
 
@@ -2572,6 +2748,11 @@ def run_retrieval_evaluation(
                 if resolved_selector_cfg is not None
                 else None
             ),
+            "relevance_gate": (
+                (rstats or {}).get("relevance_gate")
+                if resolved_gate_cfg is not None
+                else None
+            ),
             "min_score": None,
             "top_k_values": list(k_values),
             "anchor_match_mode": anchor_match_mode,
@@ -2714,7 +2895,7 @@ def run_retrieval_evaluation(
 
 def evaluate_shared_rerank_pool(
     *,
-    configs: Sequence[Tuple[str, Any]],
+    configs: Sequence[Tuple[Any, ...]],
     split: str = "dev",
     dataset_path: Optional[Path] = None,
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
@@ -2768,6 +2949,7 @@ def evaluate_shared_rerank_pool(
         _validate_rrf_constant,
         _validate_weight,
     )
+    from utils.relevance_gate import evaluate_relevance_gate
 
     bw = _validate_weight("bm25_weight", bm25_weight)
     tw = _validate_weight("tfidf_weight", tfidf_weight)
@@ -2876,12 +3058,23 @@ def evaluate_shared_rerank_pool(
     has_6_and_10 = (6 in k_values) and (10 in k_values)
 
     reports_by_label: Dict[str, Dict[str, Any]] = {}
-    for label, sel_cfg in configs:
+    for cfg_entry in configs:
+        if len(cfg_entry) == 2:
+            label, sel_cfg = cfg_entry
+            gate_cfg = None
+        elif len(cfg_entry) == 3:
+            label, sel_cfg, gate_cfg = cfg_entry
+        else:
+            raise ValueError(
+                f"Each config entry must be (label, selector_cfg) or (label, selector_cfg, gate_cfg), got length {len(cfg_entry)}."
+            )
         latencies_by_k: Dict[int, List[float]] = {k: [] for k in k_values}
+        gate_overhead_by_k: Dict[int, List[float]] = {k: [] for k in k_values}
         selector_overhead_by_k: Dict[int, List[float]] = {k: [] for k in k_values}
         raw_hits_by_qid: Dict[str, Dict[int, List[Tuple[ParsedChunk, float]]]] = {}
         selected_hits_by_qid: Dict[str, List[Any]] = {}
         scope_by_qid: Dict[str, Any] = {}
+        gate_decision_by_qid: Dict[str, Any] = {}
 
         max_k = max(k_values)
         for q in questions:
@@ -2891,10 +3084,20 @@ def evaluate_shared_rerank_pool(
             raw_hits_by_qid[qid] = {}
 
             for k in k_values:
+                t_gate0 = time.perf_counter()
+                gate_dec = evaluate_relevance_gate(pool, gate_cfg)
+                gate_ms = (time.perf_counter() - t_gate0) * 1000.0
+                if k == max_k:
+                    gate_decision_by_qid[qid] = gate_dec
+
                 t_sel0 = time.perf_counter()
-                if sel_cfg is None or not pool:
+                if not gate_dec.passed:
+                    chosen_k = []
+                    if k == max_k:
+                        scope_by_qid[qid] = None
+                elif sel_cfg is None or not pool:
                     chosen_k = list(pool[:k])
-                    if sel_cfg is not None and not pool:
+                    if sel_cfg is not None and not pool and k == max_k:
                         scope_by_qid[qid] = None
                 else:
                     chosen_k, scope_res = select_diverse_evidence(
@@ -2908,8 +3111,9 @@ def evaluate_shared_rerank_pool(
                     if k == max_k:
                         scope_by_qid[qid] = scope_res
                 sel_ms = (time.perf_counter() - t_sel0) * 1000.0
+                gate_overhead_by_k[k].append(gate_ms)
                 selector_overhead_by_k[k].append(sel_ms)
-                latencies_by_k[k].append(pool_ms + sel_ms)
+                latencies_by_k[k].append(pool_ms + gate_ms + sel_ms)
                 raw_hits_by_qid[qid][k] = [
                     (
                         h.chunk,
@@ -2934,7 +3138,24 @@ def evaluate_shared_rerank_pool(
             )
             for k in k_values:
                 rec["by_k"][k]["query_latency_ms"] = latencies_by_k[k][idx]
+                rec["by_k"][k]["gate_overhead_ms"] = gate_overhead_by_k[k][idx]
                 rec["by_k"][k]["selector_overhead_ms"] = selector_overhead_by_k[k][idx]
+
+            gd = gate_decision_by_qid[qid]
+            rec["relevance_gate"] = {
+                "enabled": bool(gd.enabled),
+                "passed": bool(gd.passed),
+                "decision": gd.decision,
+                "reason": gd.reason,
+                "max_raw_logit": gd.max_raw_logit,
+                "min_raw_logit": gd.min_raw_logit,
+                "applied_threshold": gd.applied_threshold,
+                "candidate_count": int(gd.candidate_count),
+                "pre_gate_max_raw_logit": gd.max_raw_logit,
+                "post_gate_returned_hits": {
+                    f"@{k_v}": len(raw_hits_by_qid[qid][k_v]) for k_v in k_values
+                },
+            }
 
             if has_6_and_10:
                 chk = check_topk_prefix_consistency(
@@ -2986,7 +3207,7 @@ def evaluate_shared_rerank_pool(
                 }
                 for r_idx, dh in enumerate(diag_max)
             ]
-            if sel_cfg is not None:
+            if sel_cfg is not None and gate_decision_by_qid[qid].passed:
                 sc_res = scope_by_qid.get(qid)
                 if sc_res is None:
                     sc_res = retriever._scope_detector.detect(q["question"])
@@ -3051,8 +3272,17 @@ def evaluate_shared_rerank_pool(
             if sel_cfg is not None
             else None
         )
+        gate_cfg_dict = (
+            {
+                "enabled": bool(gate_cfg.enabled),
+                "threshold": float(gate_cfg.threshold),
+            }
+            if gate_cfg is not None
+            else None
+        )
         rstats_cfg = dict(rstats_base)
         rstats_cfg["evidence_selector"] = sel_cfg_dict
+        rstats_cfg["relevance_gate"] = gate_cfg_dict or {"enabled": False}
 
         dstats = hstats_base.get("dense_stats") or {}
         retrieval_config = {
@@ -3085,6 +3315,7 @@ def evaluate_shared_rerank_pool(
             "reranker_metadata": rmeta_base,
             "rerank_stats": rstats_cfg,
             "evidence_selector": sel_cfg_dict,
+            "relevance_gate": gate_cfg_dict,
             "min_score": None,
             "top_k_values": list(k_values),
             "anchor_match_mode": anchor_match_mode,
@@ -3103,6 +3334,9 @@ def evaluate_shared_rerank_pool(
                 f"@{k}": _latency_summary(latencies_by_k[k]) for k in k_values
             },
             "warm_query_latency_ms": warm_latencies_by_k,
+            "gate_overhead_ms": {
+                f"@{k}": _latency_summary(gate_overhead_by_k[k]) for k in k_values
+            },
             "selector_overhead_ms": {
                 f"@{k}": _latency_summary(selector_overhead_by_k[k]) for k in k_values
             },
@@ -3216,6 +3450,10 @@ def save_report_json(
                     dc_s = _num_slug(esel.get("doc_coverage_bonus", 0.25))
                     ds_suffix = "" if esel.get("enable_doc_scope_detection", True) else "_nods"
                     mode_slug += f"_mmr{lam_s}_pp{pp_s}_dc{dc_s}{ds_suffix}"
+                rg = rcfg.get("relevance_gate")
+                if isinstance(rg, dict) and rg.get("enabled", True):
+                    thr_s = _num_slug(rg.get("threshold", -3.0)).replace("-", "m")
+                    mode_slug += f"_rg{thr_s}"
             else:
                 mode_slug = f"hybrid_b{bw_s}_t{tw_s}_d{dw_s}"
         else:
@@ -3316,6 +3554,11 @@ def format_console_report(report: Dict[str, Any]) -> str:
                 f"doc_bonus={esel.get('doc_coverage_bonus')}, "
                 f"doc_scope={esel.get('enable_doc_scope_detection')}"
             )
+        rg = rcfg.get("relevance_gate")
+        if isinstance(rg, dict) and rg.get("enabled", True):
+            lines.append(
+                f"Relevance gate: enabled=True, threshold={rg.get('threshold')}"
+            )
 
     ceil = report["parser_evidence_ceiling"]
     lines.append("\n--- Parser Evidence Coverage Ceiling (Pre-Ranking) ---")
@@ -3373,6 +3616,14 @@ def format_console_report(report: Dict[str, Any]) -> str:
                 f"EmptyHitRate={stats['empty_hit_rate']:.3f}, "
                 f"MeanHits={stats['mean_returned_hits']:.2f}, "
                 f"Top1ScoreMedian={top1_str}"
+            )
+        cm = blk.get("gate_confusion_matrix")
+        if cm:
+            lines.append(
+                f"  Confusion matrix: TP={cm['tp_unanswerable_rejected']} FP={cm['fp_answerable_rejected']} "
+                f"TN={cm['tn_answerable_retained']} FN={cm['fn_unanswerable_retained']} | "
+                f"P={_fmt(cm.get('abstention_precision'))} R={_fmt(cm.get('abstention_recall'))} "
+                f"F1={_fmt(cm.get('abstention_f1'))} | AnsRet={_fmt(cm.get('answerable_retention_rate'))}"
             )
 
         contam = blk["contamination"]["all_queries"]
@@ -3526,6 +3777,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Disable query-aware document scope detection when evidence selector is active (--retriever reranked only)",
     )
     parser.add_argument(
+        "--relevance-threshold",
+        type=float,
+        default=None,
+        help="Optional query-level raw cross-encoder logit gate threshold (--retriever reranked only)",
+    )
+    parser.add_argument(
         "--no-exclude-references",
         dest="exclude_references",
         action="store_false",
@@ -3607,6 +3864,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "Evidence selector options (--mmr-lambda, --page-redundancy-penalty, "
             "--doc-coverage-bonus, --disable-doc-scope) can only be used with --retriever reranked"
         )
+    if args.retriever != "reranked" and args.relevance_threshold is not None:
+        parser.error(
+            "--relevance-threshold can only be used with --retriever reranked"
+        )
 
     default_dw = 3.0 if args.retriever == "reranked" else 1.0
     report = run_retrieval_evaluation(
@@ -3636,6 +3897,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         page_redundancy_penalty=args.page_redundancy_penalty,
         doc_coverage_bonus=args.doc_coverage_bonus,
         disable_doc_scope=bool(args.disable_doc_scope),
+        relevance_threshold=args.relevance_threshold,
         include_ungated_diagnostics=args.include_ungated_diagnostics,
     )
     print(format_console_report(report))

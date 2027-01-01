@@ -51,6 +51,11 @@ from utils.hybrid_retriever import (
     LexicalDenseHybridRetriever,
 )
 from utils.pdf_parser import ParsedChunk
+from utils.relevance_gate import (
+    GatedRetrievalResult,
+    RelevanceGateConfig,
+    evaluate_relevance_gate,
+)
 
 
 DEFAULT_RERANKER_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
@@ -832,6 +837,7 @@ class RerankedChunkRetriever:
         evidence_selector: Optional[EvidenceSelectorConfig] = None,
         scope_detector: Optional[DocumentScopeDetector] = None,
         doc_metadata_by_key: Optional[Dict[str, Dict[str, Optional[str]]]] = None,
+        relevance_gate: Optional[RelevanceGateConfig] = None,
     ) -> None:
         t_start = time.perf_counter()
 
@@ -912,6 +918,14 @@ class RerankedChunkRetriever:
             )
         )
         self._last_scope_result: Optional[DocumentScopeResult] = None
+        if relevance_gate is not None and not isinstance(
+            relevance_gate, RelevanceGateConfig
+        ):
+            raise ValueError(
+                "relevance_gate must be a RelevanceGateConfig or None, got "
+                f"{type(relevance_gate).__name__}."
+            )
+        self.relevance_gate: Optional[RelevanceGateConfig] = relevance_gate
 
         self.index_build_ms: float = (time.perf_counter() - t_start) * 1000.0
 
@@ -1049,27 +1063,42 @@ class RerankedChunkRetriever:
             )
         return reranked_pool
 
-    def retrieve_with_diagnostics(
+    def retrieve_with_gate(
         self,
         query: str,
         top_k: int = 6,
         *,
         requested_doc_ids: Optional[Sequence[str]] = None,
-    ) -> List[RerankRetrievalHit]:
+    ) -> GatedRetrievalResult:
         """
-        Execute Stage-1 H3 candidate pool generation, Stage-2 cross-encoder
-        reranking over all expanded candidate windows, and optional post-reranking
-        diversity/document selection, returning top-`top_k` unique parent chunks.
+        Stateless, thread-safe gated retrieval pipeline:
+        1) Run Stage-1 H3 candidate pool + Stage-2 cross-encoder scoring ONCE.
+        2) Evaluate the query-level relevance gate strictly against the maximum
+           raw cross-encoder logit across the complete pre-MMR scored pool.
+        3) Skip diversity selection and return `hits=[]` when rejected; otherwise
+           apply optional diversity selection up to `top_k`.
+        Always preserves `gate_decision` and `raw_scored_pool` cleanly without
+        mutating retriever instance state.
         """
         k = _validate_positive_int("top_k", top_k, minimum=1)
         scored_pool = self.retrieve_scored_pool(query)
-        if not scored_pool:
-            self._last_scope_result = None
-            return []
+        gate_decision = evaluate_relevance_gate(scored_pool, self.relevance_gate)
 
-        if self.evidence_selector is None:
-            self._last_scope_result = None
-            return scored_pool[:k]
+        if not gate_decision.passed:
+            return GatedRetrievalResult(
+                hits=[],
+                gate_decision=gate_decision,
+                raw_scored_pool=scored_pool,
+                scope_result=None,
+            )
+
+        if self.evidence_selector is None or not scored_pool:
+            return GatedRetrievalResult(
+                hits=list(scored_pool[:k]),
+                gate_decision=gate_decision,
+                raw_scored_pool=scored_pool,
+                scope_result=None,
+            )
 
         selected, scope = select_diverse_evidence(
             query.strip(),
@@ -1080,8 +1109,31 @@ class RerankedChunkRetriever:
             scope_detector=self._scope_detector,
             requested_doc_ids=requested_doc_ids,
         )
-        self._last_scope_result = scope
-        return selected
+        return GatedRetrievalResult(
+            hits=selected,
+            gate_decision=gate_decision,
+            raw_scored_pool=scored_pool,
+            scope_result=scope,
+        )
+
+    def retrieve_with_diagnostics(
+        self,
+        query: str,
+        top_k: int = 6,
+        *,
+        requested_doc_ids: Optional[Sequence[str]] = None,
+    ) -> List[RerankRetrievalHit]:
+        """
+        Execute Stage-1 H3 candidate pool generation, Stage-2 cross-encoder
+        reranking over all expanded candidate windows, optional relevance gating,
+        and optional post-reranking diversity/document selection, returning
+        top-`top_k` unique parent chunks (or `[]` when rejected by the gate).
+        """
+        gated = self.retrieve_with_gate(
+            query, top_k=top_k, requested_doc_ids=requested_doc_ids
+        )
+        self._last_scope_result = gated.scope_result
+        return list(gated.hits)
 
     def retrieve(
         self,
@@ -1091,12 +1143,13 @@ class RerankedChunkRetriever:
         requested_doc_ids: Optional[Sequence[str]] = None,
     ) -> List[Tuple[ParsedChunk, float]]:
         """
-        Drop-in evaluator contract: delegates directly to `retrieve_with_diagnostics()`
+        Drop-in evaluator contract: delegates cleanly to stateless `retrieve_with_gate()`
         so Stage-1 and Stage-2 neural inference run at most once per query.
-        Returns raw cross-encoder logits as the float score so downstream
-        relevance diagnostics stay uncorrupted even when diversity selection reorders hits.
+        Returns raw cross-encoder logits as the float score (or `[]` when rejected
+        by the relevance gate) so downstream relevance diagnostics stay uncorrupted
+        even when diversity selection reorders hits.
         """
-        diag_hits = self.retrieve_with_diagnostics(
+        gated = self.retrieve_with_gate(
             query, top_k=top_k, requested_doc_ids=requested_doc_ids
         )
         return [
@@ -1104,7 +1157,7 @@ class RerankedChunkRetriever:
                 hit.chunk,
                 float(hit.rerank_score if hit.rerank_score is not None else hit.score),
             )
-            for hit in diag_hits
+            for hit in gated.hits
         ]
 
     def get_index_stats(self) -> Dict[str, Any]:
@@ -1125,6 +1178,14 @@ class RerankedChunkRetriever:
             if self.evidence_selector is not None
             else {"enabled": False}
         )
+        gate_cfg = (
+            {
+                "enabled": bool(self.relevance_gate.enabled),
+                "threshold": float(self.relevance_gate.threshold),
+            }
+            if self.relevance_gate is not None
+            else {"enabled": False}
+        )
         return {
             "retriever_class": "RerankedChunkRetriever",
             "stage1_hybrid_stats": stage1_stats,
@@ -1138,6 +1199,7 @@ class RerankedChunkRetriever:
             "prebuilt_bge_parents_indexed": len(self._prebuilt_windows_by_parent_id),
             "parent_similarity_vectors_count": len(self._parent_vectors_by_id),
             "evidence_selector": sel_cfg,
+            "relevance_gate": gate_cfg,
             "exclude_references": self.exclude_references,
             "total_parsed_chunks": self.total_parsed_chunks,
             "indexed_parent_chunks": self.indexed_chunks,

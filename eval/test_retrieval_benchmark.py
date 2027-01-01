@@ -1483,6 +1483,253 @@ class TestRerankedEvaluatorExtension(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 evaluator_main(["--retriever", "hybrid", "--disable-doc-scope"])
 
+    def test_relevance_gate_confusion_matrix_zero_hits_and_shared_pool_parity(self) -> None:
+        from unittest import mock
+        import numpy as np
+
+        from eval.retrieval_benchmark import (
+            compute_gate_confusion_matrix,
+            evaluate_shared_rerank_pool,
+        )
+        from utils.embedding_cache import PassageEmbeddingCache
+        from utils.embedding_windows import WindowConfig
+        from utils.embeddings import BaseTextEmbedder, EmbeddingModelConfig
+        from utils.evidence_selector import EvidenceSelectorConfig
+        from utils.relevance_gate import RelevanceGateConfig, RelevanceGateValidationError
+        from utils.reranker import BaseCrossEncoder, CrossEncoderModelConfig
+
+        # 1. Confusion matrix unit edge cases:
+        # 1a. TP=FP=FN=0 -> P, R, and F1 all undefined (None)
+        recs_all_zero = [
+            {"answerable": True, "unanswerable_type": None, "by_k": {6: {"empty_hits": False}}},
+        ]
+        cm_zero = compute_gate_confusion_matrix(recs_all_zero, 6)
+        self.assertEqual((cm_zero["tp_unanswerable_rejected"], cm_zero["fp_answerable_rejected"], cm_zero["tn_answerable_retained"], cm_zero["fn_unanswerable_retained"]), (0, 0, 1, 0))
+        self.assertIsNone(cm_zero["abstention_precision"])
+        self.assertIsNone(cm_zero["abstention_recall"])
+        self.assertIsNone(cm_zero["abstention_f1"])
+        self.assertTrue(any("abstention_precision" in m for m in cm_zero["undefined_metrics"]))
+        self.assertTrue(any("abstention_recall" in m for m in cm_zero["undefined_metrics"]))
+        self.assertTrue(any("abstention_f1" in m for m in cm_zero["undefined_metrics"]))
+
+        # 1b. TP=0, FP=0, FN=3 (disabled gate with unanswerables) -> P=None, R=0.0, F1=0.0
+        recs_no_pred = [
+            {"answerable": True, "unanswerable_type": None, "by_k": {6: {"empty_hits": False}}},
+            {"answerable": False, "unanswerable_type": "on_topic_near_miss", "by_k": {6: {"empty_hits": False}}},
+            {"answerable": False, "unanswerable_type": "on_topic_near_miss", "by_k": {6: {"empty_hits": False}}},
+            {"answerable": False, "unanswerable_type": "off_topic", "by_k": {6: {"empty_hits": False}}},
+        ]
+        cm0 = compute_gate_confusion_matrix(recs_no_pred, 6)
+        self.assertEqual((cm0["tp_unanswerable_rejected"], cm0["fp_answerable_rejected"], cm0["tn_answerable_retained"], cm0["fn_unanswerable_retained"]), (0, 0, 1, 3))
+        self.assertIsNone(cm0["abstention_precision"])
+        self.assertEqual(cm0["abstention_recall"], 0.0)
+        self.assertEqual(cm0["abstention_f1"], 0.0)
+        self.assertTrue(any("abstention_precision" in m for m in cm0["undefined_metrics"]))
+        self.assertFalse(any("abstention_f1" in m for m in cm0["undefined_metrics"]))
+        self.assertEqual(cm0["answerable_retention_rate"], 1.0)
+        self.assertEqual(cm0["answerable_false_rejection_rate"], 0.0)
+
+        # 1c. TP=0, FP=1, FN=0 (false rejection with zero unanswerables) -> P=0.0, R=None, F1=0.0
+        recs_fp_only = [
+            {"answerable": True, "unanswerable_type": None, "by_k": {6: {"empty_hits": True}}},
+            {"answerable": True, "unanswerable_type": None, "by_k": {6: {"empty_hits": False}}},
+        ]
+        cm_fp = compute_gate_confusion_matrix(recs_fp_only, 6)
+        self.assertEqual((cm_fp["tp_unanswerable_rejected"], cm_fp["fp_answerable_rejected"], cm_fp["tn_answerable_retained"], cm_fp["fn_unanswerable_retained"]), (0, 1, 1, 0))
+        self.assertEqual(cm_fp["abstention_precision"], 0.0)
+        self.assertIsNone(cm_fp["abstention_recall"])
+        self.assertEqual(cm_fp["abstention_f1"], 0.0)
+        self.assertTrue(any("abstention_recall" in m for m in cm_fp["undefined_metrics"]))
+        self.assertFalse(any("abstention_f1" in m for m in cm_fp["undefined_metrics"]))
+
+        # Mixed confusion matrix
+        recs_mixed = [
+            {"answerable": True, "unanswerable_type": None, "by_k": {6: {"empty_hits": False}}},
+            {"answerable": True, "unanswerable_type": None, "by_k": {6: {"empty_hits": True}}},
+            {"answerable": False, "unanswerable_type": "off_topic", "by_k": {6: {"empty_hits": True}}},
+            {"answerable": False, "unanswerable_type": "on_topic_near_miss", "by_k": {6: {"empty_hits": False}}},
+        ]
+        cmm = compute_gate_confusion_matrix(recs_mixed, 6)
+        self.assertEqual((cmm["tp_unanswerable_rejected"], cmm["fp_answerable_rejected"], cmm["tn_answerable_retained"], cmm["fn_unanswerable_retained"]), (1, 1, 1, 1))
+        self.assertAlmostEqual(cmm["abstention_precision"], 0.5)
+        self.assertAlmostEqual(cmm["abstention_recall"], 0.5)
+        self.assertAlmostEqual(cmm["abstention_f1"], 0.5)
+
+        # 2. End-to-end evaluator + shared pool parity + 100% rejection ZeroDivision safety
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "alpha.pdf"
+            doc = pymupdf.open()
+            doc.new_page().insert_text((72, 72), "Alpha Paper")
+            doc.save(p1)
+            doc.close()
+            sha1 = hashlib.sha256(p1.read_bytes()).hexdigest()
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"documents": [{"document_id": "alpha", "split": "dev", "path": str(p1), "pages": 1, "sha256": sha1}]}),
+                encoding="utf-8",
+            )
+            c1 = ParsedChunk(chunk_id="c1", paper_title="Alpha Paper", section="Methodology", page_number=1, text="relevant attention window mechanism")
+            c2 = ParsedChunk(chunk_id="c2", paper_title="Alpha Paper", section="Results", page_number=1, text="unrelated distracting passage text")
+            parsed_doc = ParsedDocument(paper_title="Alpha Paper", page_count=1, chunks=[c1, c2])
+
+            ds_path = root / "ds_rg.json"
+            ds_path.write_text(
+                json.dumps({
+                    "dataset_version": "1.0.0-test",
+                    "split": "dev",
+                    "corpus_manifest": str(manifest_path),
+                    "questions": [
+                        {
+                            "question_id": "q_ans",
+                            "question": "How does the attention window mechanism work?",
+                            "category": "direct_factual",
+                            "answerable": True,
+                            "unanswerable_type": None,
+                            "expected_answer": "ans",
+                            "gold_evidence": [_make_ev("ev1", "fg1", "alpha", 1, ["attention window mechanism"])],
+                            "absence_verification": None,
+                            "annotation_notes": [],
+                        },
+                        {
+                            "question_id": "q_unans",
+                            "question": "Unrelated topic query",
+                            "category": "unanswerable",
+                            "unanswerable_type": "off_topic",
+                            "answerable": False,
+                            "expected_answer": "abstain",
+                            "gold_evidence": [],
+                            "absence_verification": "checked",
+                            "annotation_notes": [],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            class _RGEmbedder(BaseTextEmbedder):
+                def __init__(self) -> None:
+                    self._cfg = EmbeddingModelConfig(
+                        model_name="mock-bge", hf_repo="m/b", revision="r1",
+                        model_file="m.onnx", precision="fp32", embedding_dim=2,
+                        max_tokens=64, query_instruction="Q: ", use_query_instruction=True,
+                        cache_dir=root / "cemb",
+                    )
+                @property
+                def config(self): return self._cfg
+                def count_tokens(self, text: str, *, is_query: bool = False, use_query_instruction=None) -> int:
+                    return len(text.split()) + 2
+                def embed_query(self, text: str, *, use_query_instruction=None) -> np.ndarray:
+                    return np.array([1.0, 0.0], dtype=np.float32)
+                def embed_passages(self, texts, batch_size=None) -> np.ndarray:
+                    return np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (len(texts), 1))
+                def get_metadata(self): return {"model_name": "mock-bge", "model_initialized": True}
+
+            class _RGCE(BaseCrossEncoder):
+                def __init__(self) -> None:
+                    self._cfg = CrossEncoderModelConfig(
+                        model_name="Xenova/ms-marco-MiniLM-L-6-v2",
+                        hf_repo="Xenova/ms-marco-MiniLM-L-6-v2",
+                        revision="mock-rev", model_file="onnx/model.onnx",
+                        precision="fp32", max_tokens=64, default_batch_size=8,
+                    )
+                    self.score_calls = 0
+                @property
+                def config(self): return self._cfg
+                def count_pair_tokens(self, query: str, passage: str) -> int:
+                    return len(query.split()) + len(passage.split()) + 3
+                def score_pairs(self, pairs, *, batch_size=None):
+                    self.score_calls += 1
+                    out = []
+                    for q, p in pairs:
+                        if "attention" in q and "attention" in p:
+                            out.append(2.5)
+                        elif "Unrelated" in q:
+                            out.append(-4.5)
+                        else:
+                            out.append(-1.0)
+                    return out
+                def get_metadata(self): return {"model_name": "Xenova/ms-marco-MiniLM-L-6-v2", "model_initialized": True}
+
+            wcfg = WindowConfig(direct_max_content_tokens=32, target_window_content_tokens=28, overlap_content_tokens=2)
+            cache = PassageEmbeddingCache(root / "cache_rg", enabled=True)
+            sel_cfg = EvidenceSelectorConfig(lambda_mmr=0.75, page_penalty=0.0, doc_coverage_bonus=0.0)
+            ce_shared = _RGCE()
+
+            shared = evaluate_shared_rerank_pool(
+                configs=[
+                    ("disabled", sel_cfg, None),
+                    ("thr_m3", sel_cfg, RelevanceGateConfig(enabled=True, threshold=-3.0)),
+                    ("thr_all_reject", sel_cfg, RelevanceGateConfig(enabled=True, threshold=10.0)),
+                ],
+                split="dev",
+                dataset_path=ds_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                candidate_depth=2,
+                dense_embedder=_RGEmbedder(),
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                cross_encoder=ce_shared,
+                parser_fn=lambda *a, **kw: parsed_doc,
+            )
+            self.assertEqual(ce_shared.score_calls, 2)  # 1 pass per question across all 3 gate configs
+
+            r_m3_sh = shared["thr_m3"]
+            r_all_sh = shared["thr_all_reject"]
+            cm_m3 = r_m3_sh["aggregate_metrics"]["@2"]["gate_confusion_matrix"]
+            self.assertEqual((cm_m3["tp_unanswerable_rejected"], cm_m3["fp_answerable_rejected"], cm_m3["tn_answerable_retained"], cm_m3["fn_unanswerable_retained"]), (1, 0, 1, 0))
+            self.assertEqual(cm_m3["abstention_f1"], 1.0)
+            self.assertEqual(r_m3_sh["per_question"][1]["relevance_gate"]["pre_gate_max_raw_logit"], -4.5)
+            self.assertEqual(r_m3_sh["per_question"][1]["relevance_gate"]["post_gate_returned_hits"]["@2"], 0)
+
+            # 100% rejection safety: zero returned hits -> zero rates cleanly without ZeroDivisionError, answerable denominator preserved!
+            agg_all = r_all_sh["aggregate_metrics"]["@2"]
+            self.assertEqual(agg_all["question_count"], 1)
+            self.assertEqual(agg_all["strict_evidence_anchor_recall_macro"], 0.0)
+            self.assertEqual(agg_all["duplicate_page_rate_over_returned"], 0.0)
+            self.assertEqual(agg_all["contamination"]["all_queries"]["parser_tagged_references_rate"], 0.0)
+            self.assertEqual(r_all_sh["per_question"][0]["relevance_gate"]["pre_gate_max_raw_logit"], 2.5)
+
+            # Live end-to-end parity & slug check
+            r_m3_live = run_retrieval_evaluation(
+                split="dev",
+                dataset_path=ds_path,
+                manifest_path=manifest_path,
+                top_k_values=(1, 2),
+                retriever_type="reranked",
+                bm25_weight=1.0,
+                tfidf_weight=1.0,
+                dense_weight=3.0,
+                candidate_depth=2,
+                mmr_lambda=0.75,
+                page_redundancy_penalty=0.0,
+                doc_coverage_bonus=0.0,
+                relevance_threshold=-3.0,
+                dense_embedder=_RGEmbedder(),
+                dense_window_config=wcfg,
+                dense_cache=cache,
+                cross_encoder=_RGCE(),
+                parser_fn=lambda *a, **kw: parsed_doc,
+            )
+            self.assertEqual(
+                r_m3_live["aggregate_metrics"]["@2"]["gate_confusion_matrix"],
+                cm_m3,
+            )
+            out_dir = root / "out_rg"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch("eval.retrieval_benchmark._default_external_artifact_dir", return_value=out_dir):
+                p_rg = save_report_json(r_m3_live)
+            self.assertTrue(p_rg.name.endswith("_mmr0p75_pp0_dc0_rgm3.json"))
+
+            # CLI / API invalid gate flags rejected
+            with self.assertRaises(ValueError):
+                run_retrieval_evaluation(retriever_type="hybrid", relevance_threshold=-3.0)
+            with self.assertRaises(RelevanceGateValidationError):
+                run_retrieval_evaluation(retriever_type="reranked", relevance_threshold=float("nan"))
+            with self.assertRaises(SystemExit):
+                evaluator_main(["--retriever", "lexical", "--relevance-threshold", "-3.0"])
+
 
 if __name__ == "__main__":
     unittest.main()
